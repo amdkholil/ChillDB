@@ -39,14 +39,16 @@ GDK_BACKEND=x11 WEBKIT_DISABLE_COMPOSITING_MODE=1 LIBGL_ALWAYS_SOFTWARE=1 npm ru
 - `src/types.ts` — shared TypeScript contracts. Keep these in sync with Rust
   serde structs.
 - `src/style.css` — all styling. Use existing CSS variables and components.
+- `src/ui.ts` — toast/confirm/modal primitives; `src/icons.ts` — inline SVG icons.
 - `src-tauri/src/lib.rs` — Tauri app state, commands, and profile persistence.
+- `src-tauri/src/secrets.rs` — OS credential store (keyring) for saved passwords and SSH secrets.
 - `src-tauri/src/db.rs` — connection handling, introspection, SQL execution,
   pagination, row CRUD, and DDL helpers.
 - `src-tauri/src/ssh.rs` — SSH tunnel implementation using `ssh2`.
 - `src-tauri/src/notify.rs` — optional Discord error notifications.
 - `scripts/version.mjs` — release version and changelog enforcement.
 - `.github/workflows/ci.yml` — build validation on pushes and pull requests.
-- `.github/workflows/release.yml` — Linux and Windows release builds on tags.
+- `.github/workflows/release.yml` — Linux, Windows, and macOS release builds on tags.
 
 Database profiles live outside the repository, at
 `~/.local/share/io.chilldb.desktop/connections.json` (mode `0600`), and contain
@@ -135,7 +137,7 @@ Release procedure:
 7. Create and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, validates the
-version and changelog, builds Linux and Windows installers, and creates a draft
+version and changelog, builds Linux, Windows, and macOS installers, and creates a draft
 GitHub release. Update the draft release notes from `CHANGELOG.md`, then publish.
 
 Never reuse or move a published tag. If a release is broken, bump the patch

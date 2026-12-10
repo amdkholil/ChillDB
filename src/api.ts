@@ -45,14 +45,9 @@ export function reportError(
 }
 
 export function errorMessage(error: unknown): string {
-  const message =
-    typeof error === "string"
-      ? error
-      : error instanceof Error
-        ? error.message
-        : String(error);
-  reportError(message);
-  return message;
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error);
 }
 
 export const api = {

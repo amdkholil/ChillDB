@@ -73,6 +73,34 @@ function defaultPort(kind: DbKind): number {
   return kind === "postgres" ? 5432 : 3306;
 }
 
+function connectionReadOnly(profileId: string): boolean {
+  return conns.get(profileId)?.profile.readOnly === true;
+}
+
+function activeTableTarget(): { profileId: string; schema: string; table: string } | null {
+  const tab = activeTab();
+  if (!tab) return null;
+  if (tab.type === "table" || tab.type === "structure") {
+    return { profileId: tab.profileId, schema: tab.schema, table: tab.table };
+  }
+  return null;
+}
+
+function revealActiveTableInSidebar(): void {
+  const target = activeTableTarget();
+  const conn = target ? conns.get(target.profileId) : undefined;
+  if (!target || !conn) return;
+  if (!conn.expanded) conn.expanded = true;
+  if (!conn.expandedSchemas.has(target.schema)) {
+    conn.expandedSchemas.add(target.schema);
+  }
+  renderSidebar();
+  const selector = `.tree-row[data-action="open-table"][data-id="${CSS.escape(target.profileId)}"][data-schema="${CSS.escape(target.schema)}"][data-table="${CSS.escape(target.table)}"]`;
+  document
+    .querySelector<HTMLElement>(selector)
+    ?.scrollIntoView({ block: "nearest" });
+}
+
 /* ---------------------------------------------------------------- history */
 
 const HISTORY_KEY = "chilldb.history";
@@ -208,7 +236,8 @@ function renderShell(): void {
         <button class="btn primary" data-action="add-connection">${icons.plus} New connection</button>
       </header>
       <div class="body">
-        <aside class="sidebar">
+        <aside class="sidebar" id="sidebar">
+          <div class="sidebar-resizer" id="sidebar-resizer" title="Drag to resize"></div>
           <div class="sidebar-head">
             <span>Connections</span>
             <button class="icon-btn" title="New connection" data-action="add-connection">${icons.plus}</button>
@@ -228,6 +257,47 @@ function renderShell(): void {
       </div>
     </div>
   `;
+  initSidebarResizer();
+}
+
+const SIDEBAR_WIDTH_KEY = "chilldb.sidebar-width";
+
+function initSidebarResizer(): void {
+  const sidebar = byId<HTMLElement>("sidebar");
+  const resizer = byId<HTMLElement>("sidebar-resizer");
+  if (!sidebar || !resizer || resizer.dataset.bound) return;
+  resizer.dataset.bound = "true";
+
+  const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+  if (Number.isFinite(saved) && saved >= 200 && saved <= 560) {
+    sidebar.style.setProperty("--sidebar-width", `${saved}px`);
+  }
+
+  resizer.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    resizer.classList.add("dragging");
+    resizer.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const startWidth = sidebar.getBoundingClientRect().width;
+
+    const onMove = (move: PointerEvent) => {
+      const next = Math.min(560, Math.max(200, startWidth + move.clientX - startX));
+      sidebar.style.setProperty("--sidebar-width", `${next}px`);
+    };
+    const onUp = () => {
+      resizer.classList.remove("dragging");
+      resizer.removeEventListener("pointermove", onMove);
+      const current = sidebar.getBoundingClientRect().width;
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(Math.round(current)));
+      } catch {
+        /* ignore */
+      }
+    };
+    resizer.addEventListener("pointermove", onMove);
+    resizer.addEventListener("pointerup", onUp, { once: true });
+    resizer.addEventListener("pointercancel", onUp, { once: true });
+  });
 }
 
 /* ---------------------------------------------------------------- sidebar */
@@ -512,23 +582,24 @@ function tablesHtml(
     return `<div class="tree-loading nested">${spinner("Loading objects…")}</div>`;
   }
   const tables = conn.tables[schema] ?? [];
-  const routines = conn.routines[schema] ?? [];
-  const triggers = conn.triggers[schema] ?? [];
-  const indexes = conn.indexes[schema] ?? [];
 
-  const openTables = conn.expandedSections.has(`${schema}:tables`) || !conn.expandedSections.has(`${schema}:init`);
-  const openRoutines = conn.expandedSections.has(`${schema}:routines`);
-  const openTriggers = conn.expandedSections.has(`${schema}:triggers`);
-  const openIndexes = conn.expandedSections.has(`${schema}:indexes`);
+  if (tables.length === 0) {
+    return `<div class="tree-loading nested">No tables</div>`;
+  }
 
-  const tablesContent = tables.length === 0
-    ? `<div class="tree-loading nested">No tables</div>`
-    : tables
+  return `
+    <div class="tree-children">
+      ${tables
         .map((table) => {
           const isView = isViewKind(table.kind);
+          const target = activeTableTarget();
+          const isActive = !!target &&
+            target.profileId === profile.id &&
+            target.schema === table.schema &&
+            target.table === table.name;
           return `
             <div class="tree-line">
-              <button class="tree-row nested" data-action="open-table"
+              <button class="tree-row nested${isActive ? " active" : ""}" data-action="open-table"
                 data-id="${esc(profile.id)}" data-schema="${esc(table.schema)}"
                 data-table="${esc(table.name)}" data-kind="${esc(table.kind)}">
                 <span class="tree-icon">${isView ? icons.view : icons.table}</span>
@@ -538,91 +609,7 @@ function tablesHtml(
             </div>
           `;
         })
-        .join("");
-
-  const routinesContent = routines.length === 0
-    ? `<div class="tree-loading nested">No routines</div>`
-    : routines
-        .map((r) => `
-          <div class="tree-line">
-            <button class="tree-row nested static" title="${esc(r.routineType)}: ${esc(r.name)} (${esc(r.dataType ?? "void")})">
-              <span class="tree-icon">${icons.code}</span>
-              <span class="tree-name">${esc(r.name)}</span>
-              <span class="tag">${esc(r.routineType.toLowerCase())}</span>
-            </button>
-          </div>
-        `)
-        .join("");
-
-  const triggersContent = triggers.length === 0
-    ? `<div class="tree-loading nested">No triggers</div>`
-    : triggers
-        .map((tr) => `
-          <div class="tree-line">
-            <button class="tree-row nested static" title="Trigger on ${esc(tr.tableName)} [${esc(tr.timing)} ${esc(tr.event)}]">
-              <span class="tree-icon">${icons.bolt}</span>
-              <span class="tree-name">${esc(tr.name)}</span>
-              <span class="tag">${esc(tr.event.toLowerCase())}</span>
-            </button>
-          </div>
-        `)
-        .join("");
-
-  const indexesContent = indexes.length === 0
-    ? `<div class="tree-loading nested">No indexes</div>`
-    : indexes
-        .map((idx) => `
-          <div class="tree-line">
-            <button class="tree-row nested static" title="Index on ${esc(idx.tableName)} (${esc(idx.columns.join(", "))}) [${esc(idx.indexType)}]">
-              <span class="tree-icon">${icons.columns}</span>
-              <span class="tree-name">${esc(idx.name)}</span>
-              ${idx.primary ? '<span class="tag pk">pk</span>' : idx.unique ? '<span class="tag">unique</span>' : ""}
-            </button>
-          </div>
-        `)
-        .join("");
-
-  return `
-    <div class="tree-subgroup">
-      <!-- Tables -->
-      <div class="tree-line">
-        <button class="tree-row nested" data-action="toggle-section" data-id="${esc(profile.id)}" data-section="${esc(schema)}:tables">
-          <span class="chev ${openTables ? "open" : ""}">${icons.chevron}</span>
-          <span class="tree-icon">${icons.table}</span>
-          <span class="tree-name">Tables (${tables.length})</span>
-        </button>
-      </div>
-      ${openTables ? `<div class="tree-children">${tablesContent}</div>` : ""}
-
-      <!-- Procedures / Functions -->
-      <div class="tree-line">
-        <button class="tree-row nested" data-action="toggle-section" data-id="${esc(profile.id)}" data-section="${esc(schema)}:routines">
-          <span class="chev ${openRoutines ? "open" : ""}">${icons.chevron}</span>
-          <span class="tree-icon">${icons.code}</span>
-          <span class="tree-name">Routines (${routines.length})</span>
-        </button>
-      </div>
-      ${openRoutines ? `<div class="tree-children">${routinesContent}</div>` : ""}
-
-      <!-- Triggers -->
-      <div class="tree-line">
-        <button class="tree-row nested" data-action="toggle-section" data-id="${esc(profile.id)}" data-section="${esc(schema)}:triggers">
-          <span class="chev ${openTriggers ? "open" : ""}">${icons.chevron}</span>
-          <span class="tree-icon">${icons.bolt}</span>
-          <span class="tree-name">Triggers (${triggers.length})</span>
-        </button>
-      </div>
-      ${openTriggers ? `<div class="tree-children">${triggersContent}</div>` : ""}
-
-      <!-- Indexes -->
-      <div class="tree-line">
-        <button class="tree-row nested" data-action="toggle-section" data-id="${esc(profile.id)}" data-section="${esc(schema)}:indexes">
-          <span class="chev ${openIndexes ? "open" : ""}">${icons.chevron}</span>
-          <span class="tree-icon">${icons.columns}</span>
-          <span class="tree-name">Indexes (${indexes.length})</span>
-        </button>
-      </div>
-      ${openIndexes ? `<div class="tree-children">${indexesContent}</div>` : ""}
+        .join("")}
     </div>
   `;
 }
@@ -702,6 +689,7 @@ function connectionOptions(selectedId: string): string {
 }
 
 function renderQueryTab(ws: HTMLDivElement, tab: QueryTab): void {
+  const readOnly = connectionReadOnly(tab.profileId);
   ws.innerHTML = `
     <div class="view">
       <div class="view-toolbar">
@@ -709,7 +697,7 @@ function renderQueryTab(ws: HTMLDivElement, tab: QueryTab): void {
         <select class="select" id="query-conn-select" title="Connection">${connectionOptions(tab.connectionId)}</select>
         <span class="spacer"></span>
         <span class="hint"><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd> to run selection</span>
-        <button class="btn primary" id="btn-run">${icons.play} Run</button>
+        <button class="btn primary" id="btn-run" ${readOnly ? 'title="Read-only connection: only SELECT-style statements run"' : ""}>${icons.play} Run</button>
       </div>
       <div class="editor-wrap">
         <textarea id="sql-editor" spellcheck="false" placeholder="SELECT * FROM users LIMIT 50;">${esc(tab.sql)}</textarea>
@@ -856,7 +844,7 @@ function columnConfigHtml(tab: TableTab): string {
 function renderTableTab(ws: HTMLDivElement, tab: TableTab): void {
   const conn = conns.get(tab.profileId);
   const kind = conn?.profile.kind ?? "postgres";
-  const editable = !tab.isView;
+  const editable = !tab.isView && !connectionReadOnly(tab.profileId);
   const hasFilterActive = tab.filters.length > 0;
   const hasColConfigActive = tab.hiddenColumns.size > 0 || tab.columnOrder.length > 0;
 
@@ -1169,7 +1157,8 @@ function updateTableToolbar(tab: TableTab): void {
     } else if (total === null || total === undefined) {
       count.textContent = "";
     } else {
-      count.textContent = `${total.toLocaleString()} row${total === 1 ? "" : "s"}`;
+      const ms = tab.result ? fmtMs(tab.result.durationMs) : "";
+      count.innerHTML = `<strong>${total.toLocaleString()}</strong> row${total === 1 ? "" : "s"} <span class="dot">·</span> ${esc(ms)}`;
     }
   }
 
@@ -1689,6 +1678,7 @@ function parseMysqlEnum(typeName: string): string | null {
 function renderStructureTab(ws: HTMLDivElement, tab: StructureTab): void {
   const conn = conns.get(tab.profileId);
   const kind = conn?.profile.kind ?? "postgres";
+  const readOnly = connectionReadOnly(tab.profileId);
   const enumTypes = kind === "postgres" ? (conn?.enumTypes ?? []) : [];
   const activeSection = tab.activeSection ?? "columns";
 
@@ -1702,10 +1692,11 @@ function renderStructureTab(ws: HTMLDivElement, tab: StructureTab): void {
         <span class="view-label">${icons.columns}
           <span class="crumb">${esc(tab.schema)}</span>.<strong>${esc(tab.table)}</strong>
         </span>
-        <button class="btn ghost small" id="btn-rename-table" title="Rename table">
+        <button class="btn ghost small" id="btn-rename-table" title="Rename table" ${readOnly ? "disabled" : ""}>
           ${icons.edit} Rename table
         </button>
         <span class="spacer"></span>
+        ${readOnly ? `<span class="tag ro">read-only</span>` : ""}
         <button class="btn" id="btn-refresh-structure">${icons.refresh} Refresh</button>
         <span class="db-kind-tag">${kind === "postgres" ? "PostgreSQL" : "MySQL"}</span>
       </div>
@@ -1825,18 +1816,19 @@ function structureSectionHtml(tab: StructureTab, kind: DbKind, enumTypes: string
     `;
   }
 
+  const readOnly = connectionReadOnly(tab.profileId);
   const section = tab.activeSection ?? "columns";
   if (section === "indexes") {
-    return indexesHtml(tab, kind);
+    return indexesHtml(tab, kind, readOnly);
   }
   if (section === "constraints") {
-    return constraintsHtml(tab);
+    return constraintsHtml(tab, readOnly);
   }
 
-  return columnsHtml(tab, kind, enumTypes);
+  return columnsHtml(tab, kind, enumTypes, readOnly);
 }
 
-function columnsHtml(tab: StructureTab, kind: DbKind, enumTypes: string[]): string {
+function columnsHtml(tab: StructureTab, kind: DbKind, enumTypes: string[], readOnly = false): string {
   const columns = tab.columns ?? [];
   if (columns.length === 0) {
     return `<div class="panel-state muted">This table has no fields.</div>`;
@@ -1860,8 +1852,8 @@ function columnsHtml(tab: StructureTab, kind: DbKind, enumTypes: string[]): stri
         <td>${column.autoIncrement ? "auto increment" : ""}</td>
         <td class="structure-actions-cell">
           <span class="structure-row-actions">
-            <button class="icon-btn tiny" data-field-action="edit" data-field-index="${index}" title="Edit field">${icons.edit}</button>
-            <button class="icon-btn tiny danger" data-field-action="delete" data-field-index="${index}" title="Delete field">${icons.trash}</button>
+            <button class="icon-btn tiny" data-field-action="edit" data-field-index="${index}" title="Edit field" ${readOnly ? "disabled" : ""}>${icons.edit}</button>
+            <button class="icon-btn tiny danger" data-field-action="delete" data-field-index="${index}" title="Delete field" ${readOnly ? "disabled" : ""}>${icons.trash}</button>
           </span>
         </td>
       </tr>
@@ -1885,7 +1877,7 @@ function columnsHtml(tab: StructureTab, kind: DbKind, enumTypes: string[]): stri
         <tbody>${rows}</tbody>
       </table>
     </div>
-    <form class="add-field" id="add-field-form" novalidate>
+    <form class="add-field" id="add-field-form" novalidate ${readOnly ? "hidden" : ""}>
       <div class="add-field-title">Add field</div>
       <div class="add-field-grid">
         <label class="field">
@@ -1915,7 +1907,7 @@ function columnsHtml(tab: StructureTab, kind: DbKind, enumTypes: string[]): stri
   `;
 }
 
-function indexesHtml(tab: StructureTab, kind: string): string {
+function indexesHtml(tab: StructureTab, kind: string, readOnly = false): string {
   const indexes = tab.indexes ?? [];
   const colOptions = (tab.columns ?? [])
     .map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`)
@@ -1939,7 +1931,7 @@ function indexesHtml(tab: StructureTab, kind: string): string {
             ${
               idx.primary
                 ? '<span class="faint">Primary</span>'
-                : `<button class="icon-btn tiny danger" data-index-drop="${esc(idx.name)}" title="Drop index">${icons.trash}</button>`
+                : `<button class="icon-btn tiny danger" data-index-drop="${esc(idx.name)}" title="Drop index" ${readOnly ? "disabled" : ""}>${icons.trash}</button>`
             }
           </td>
         </tr>
@@ -1978,7 +1970,7 @@ function indexesHtml(tab: StructureTab, kind: string): string {
       </table>
     </div>
 
-    <form class="add-field" id="add-index-form" novalidate>
+    <form class="add-field" id="add-index-form" novalidate ${readOnly ? "hidden" : ""}>
       <div class="add-field-title">Create Index</div>
       <div class="add-field-grid">
         <label class="field">
@@ -2005,7 +1997,7 @@ function indexesHtml(tab: StructureTab, kind: string): string {
   `;
 }
 
-function constraintsHtml(tab: StructureTab): string {
+function constraintsHtml(tab: StructureTab, readOnly = false): string {
   const constraints = tab.constraints ?? [];
   const colOptions = (tab.columns ?? [])
     .map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`)
@@ -2030,7 +2022,7 @@ function constraintsHtml(tab: StructureTab): string {
               <td><span class="tag ${c.constraintType === "PRIMARY KEY" ? "pk" : ""}">${esc(c.constraintType)}</span></td>
               <td>${detail}</td>
               <td class="structure-actions-cell">
-                <button class="icon-btn tiny danger" data-constraint-drop="${esc(c.name)}" data-constraint-type="${esc(c.constraintType)}" title="Drop constraint">${icons.trash}</button>
+                <button class="icon-btn tiny danger" data-constraint-drop="${esc(c.name)}" data-constraint-type="${esc(c.constraintType)}" title="Drop constraint" ${readOnly ? "disabled" : ""}>${icons.trash}</button>
               </td>
             </tr>
           `;
@@ -2052,7 +2044,7 @@ function constraintsHtml(tab: StructureTab): string {
       </table>
     </div>
 
-    <form class="add-field" id="add-constraint-form" novalidate>
+    <form class="add-field" id="add-constraint-form" novalidate ${readOnly ? "hidden" : ""}>
       <div class="add-field-title">Add Constraint / Foreign Key</div>
       <div class="add-field-grid">
         <label class="field">
@@ -2652,6 +2644,7 @@ function resultPanelHtml(tab: QueryTab | TableTab): string {
       tab.columnOrder,
       tab.foreignKeys ?? [],
       tab.draftNewRow,
+      false,
     );
   }
   return gridHtml(tab.result, null);
@@ -2694,22 +2687,25 @@ function gridHtml(
   columnOrder: string[] = [],
   foreignKeys: ForeignKeyRef[] = [],
   draftNewRow: Record<string, string> | null = null,
+  showFooter = true,
 ): string {
   const affected = result.rowsAffected;
-  const meta = `
-    <div class="result-meta">
+  const meta = showFooter
+    ? `
+    <div class="result-footer">
       ${
         affected === null
-          ? `<span><strong>${result.rows.length}</strong> row${result.rows.length === 1 ? "" : "s"}</span>`
-          : `<span><strong>${affected}</strong> row${affected === 1 ? "" : "s"} affected</span>`
+          ? ""
+          : `<span><strong>${affected}</strong> row${affected === 1 ? "" : "s"} affected</span>
+      <span class="dot">·</span>`
       }
-      <span class="dot">·</span>
       <span>${fmtMs(result.durationMs)}</span>
     </div>
-  `;
+  `
+    : "";
 
   if (result.columns.length === 0) {
-    return `${meta}<div class="panel-state muted">Statement executed. No result set.</div>`;
+    return `<div class="panel-state muted">Statement executed. No result set.</div>${meta}`;
   }
 
   const activeCols = getOrderedColumns(result.columns, columnOrder, hiddenColumns);
@@ -2796,7 +2792,6 @@ function gridHtml(
   }
 
   return `
-    ${meta}
     <div class="grid-scroll">
       <table class="grid">
         <thead>
@@ -2812,6 +2807,7 @@ function gridHtml(
         </tbody>
       </table>
     </div>
+    ${meta}
   `;
 }
 
@@ -2967,7 +2963,9 @@ async function runQuery(tab: QueryTab): Promise<void> {
     });
     if (conn.profile.kind === "postgres") void refreshEnumTypes(conn.profile.id);
   } catch (error) {
-    tab.error = errorMessage(error);
+    const message = errorMessage(error);
+    tab.error = message;
+    reportError(message, "Query run failed");
     pushHistory({
       at: Date.now(),
       connection: conn.profile.name,
@@ -3040,7 +3038,9 @@ async function loadPreview(tab: TableTab): Promise<void> {
       );
     }
   } catch (error) {
-    tab.error = errorMessage(error);
+    const message = errorMessage(error);
+    tab.error = message;
+    reportError(message, "Table preview failed");
   } finally {
     tab.loading = false;
     updateResultPanel(tab);
@@ -3844,6 +3844,7 @@ function openTableTab(
     }
     renderTabbar();
     renderWorkspace();
+    revealActiveTableInSidebar();
     void loadPreview(existing);
     return;
   }
@@ -3875,6 +3876,7 @@ function openTableTab(
   lastProfileId = profileId;
   renderTabbar();
   renderWorkspace();
+  revealActiveTableInSidebar();
   void loadPreview(tab);
 }
 
@@ -3897,6 +3899,7 @@ function openStructureTab(
     activeTabId = existing.id;
     renderTabbar();
     renderWorkspace();
+    revealActiveTableInSidebar();
     if (!existing.columns && !existing.loading) void loadStructure(existing);
     return;
   }
@@ -3917,6 +3920,7 @@ function openStructureTab(
   lastProfileId = profileId;
   renderTabbar();
   renderWorkspace();
+  revealActiveTableInSidebar();
   void loadStructure(tab);
 }
 
@@ -3978,11 +3982,34 @@ function activateTab(id: string): void {
   activeTabId = id;
   renderTabbar();
   renderWorkspace();
+  revealActiveTableInSidebar();
+}
+
+function tabHasUnsavedSql(tab: ViewTab): boolean {
+  return tab.type === "query" && tab.sql.trim().length > 0;
+}
+
+async function confirmUnsavedTabs(ids: string[]): Promise<boolean> {
+  const dirty = ids
+    .map((id) => tabs.find((t) => t.id === id))
+    .filter((t): t is ViewTab => !!t && tabHasUnsavedSql(t));
+  if (dirty.length === 0) return true;
+  return confirmDialog(
+    "Close tabs",
+    `Close ${dirty.length} query tab${dirty.length > 1 ? "s" : ""} with unsaved SQL? This cannot be undone.`,
+  );
 }
 
 function closeTab(id: string): void {
-  const index = tabs.findIndex((tab) => tab.id === id);
-  if (index === -1) return;
+  const tab = tabs.find((t) => t.id === id);
+  if (!tab) return;
+  if (tabHasUnsavedSql(tab)) {
+    void confirmUnsavedTabs([id]).then((ok) => {
+      if (ok) closeTab(id);
+    });
+    return;
+  }
+  const index = tabs.findIndex((t) => t.id === id);
   tabs.splice(index, 1);
   if (activeTabId === id) {
     const next = tabs[Math.min(index, tabs.length - 1)];
@@ -3993,6 +4020,17 @@ function closeTab(id: string): void {
 }
 
 function closeAllTabs(): void {
+  const ids = tabs.map((t) => t.id);
+  if (ids.some((id) => tabHasUnsavedSql(tabs.find((t) => t.id === id)!))) {
+    void confirmUnsavedTabs(ids).then((ok) => {
+      if (ok) forceCloseAllTabs();
+    });
+    return;
+  }
+  forceCloseAllTabs();
+}
+
+function forceCloseAllTabs(): void {
   tabs.length = 0;
   activeTabId = null;
   renderTabbar();
@@ -4002,6 +4040,18 @@ function closeAllTabs(): void {
 function closeOtherTabs(id: string): void {
   const target = tabs.find((t) => t.id === id);
   if (!target) return;
+  const others = tabs.filter((t) => t.id !== id).map((t) => t.id);
+  if (others.some((oid) => tabHasUnsavedSql(tabs.find((t) => t.id === oid)!))) {
+    void confirmUnsavedTabs(others).then((ok) => {
+      if (!ok) return;
+      tabs.length = 0;
+      tabs.push(target);
+      activeTabId = target.id;
+      renderTabbar();
+      renderWorkspace();
+    });
+    return;
+  }
   tabs.length = 0;
   tabs.push(target);
   activeTabId = target.id;
@@ -4012,6 +4062,13 @@ function closeOtherTabs(id: string): void {
 function closeTabsToLeft(id: string): void {
   const index = tabs.findIndex((t) => t.id === id);
   if (index <= 0) return;
+  const closing = tabs.slice(0, index).map((t) => t.id);
+  if (closing.some((cid) => tabHasUnsavedSql(tabs.find((t) => t.id === cid)!))) {
+    void confirmUnsavedTabs(closing).then((ok) => {
+      if (ok) closeTabsToLeft(id);
+    });
+    return;
+  }
   tabs.splice(0, index);
   if (!tabs.some((t) => t.id === activeTabId)) {
     activeTabId = id;
@@ -4023,6 +4080,13 @@ function closeTabsToLeft(id: string): void {
 function closeTabsToRight(id: string): void {
   const index = tabs.findIndex((t) => t.id === id);
   if (index === -1 || index >= tabs.length - 1) return;
+  const closing = tabs.slice(index + 1).map((t) => t.id);
+  if (closing.some((cid) => tabHasUnsavedSql(tabs.find((t) => t.id === cid)!))) {
+    void confirmUnsavedTabs(closing).then((ok) => {
+      if (ok) closeTabsToRight(id);
+    });
+    return;
+  }
   tabs.splice(index + 1);
   if (!tabs.some((t) => t.id === activeTabId)) {
     activeTabId = id;
@@ -4116,6 +4180,13 @@ async function switchDatabase(
     conn.error = undefined;
     clearTableSearch();
     closeDataTabsForProfile(profileId);
+    for (const tab of tabs) {
+      if (tab.profileId === profileId && tab.type === "query") {
+        tab.connectionId = session.id;
+        tab.result = undefined;
+        tab.error = undefined;
+      }
+    }
     lastProfileId = profileId;
     renderSidebar();
     renderTabbar();
@@ -4139,6 +4210,7 @@ async function disconnectProfile(profileId: string): Promise<void> {
   }
   conns.delete(profileId);
   closeTabsForProfile(profileId);
+  clearTableSearch();
   if (lastProfileId === profileId) {
     lastProfileId = conns.size > 0 ? [...conns.keys()][0] : null;
   }
@@ -4155,15 +4227,24 @@ async function loadSchemas(profileId: string): Promise<void> {
   renderSidebar();
   try {
     conn.schemas = await api.listSchemas(conn.session.id);
-    if (conn.schemas.length > 0) {
-      conn.expandedSchemas.add(conn.schemas[0]);
+    const preferred = conn.profile.database || conn.session.database;
+    const target = (preferred && conn.schemas.includes(preferred))
+      ? preferred
+      : conn.schemas[0];
+    if (target) {
+      conn.expandedSchemas.add(target);
     }
   } catch (error) {
-    conn.error = errorMessage(error);
+    const message = errorMessage(error);
+    conn.error = message;
+    reportError(message, "Load schemas failed");
   } finally {
     conn.loadingSchemas = false;
     renderSidebar();
-    const first = conn.schemas?.[0];
+    const preferred = conn.profile.database || conn.session.database;
+    const first = (preferred && conn.schemas?.includes(preferred))
+      ? preferred
+      : conn.schemas?.[0];
     if (first) void loadTables(profileId, first);
   }
 }
@@ -4808,10 +4889,13 @@ function showSchemaMenu(
   closeRowMenu();
   const menu = document.createElement("div");
   menu.className = "context-menu";
+  const readOnly = connectionReadOnly(profileId);
   menu.innerHTML = `
     <button type="button" data-schema-menu="export">${icons.database}<span>Export to SQL Dump</span></button>
+    ${readOnly ? "" : `
     <div class="context-sep"></div>
     <button type="button" class="danger" data-schema-menu="delete">${icons.trash}<span>Delete</span></button>
+    `}
   `;
   document.body.appendChild(menu);
 
@@ -4847,12 +4931,15 @@ function showTableMenu(
   closeRowMenu();
   const menu = document.createElement("div");
   menu.className = "context-menu";
+  const tableReadOnly = connectionReadOnly(profileId);
   menu.innerHTML = `
     <button type="button" data-table-menu="structure">${icons.columns}<span>Structure</span></button>
     <button type="button" data-table-menu="export">${icons.database}<span>Export to SQL Dump</span></button>
+    ${tableReadOnly ? "" : `
     <div class="context-sep"></div>
     <button type="button" class="warn" data-table-menu="truncate">${icons.eraser}<span>Truncate</span></button>
     <button type="button" class="danger" data-table-menu="delete">${icons.trash}<span>Delete</span></button>
+    `}
   `;
   document.body.appendChild(menu);
 

@@ -82,8 +82,7 @@ throttled and truncated.
 ## Releases
 
 The version in `package.json` is the single source of truth. Run
-`npm run version:check` before tagging. Pushing a `v*` tag builds Linux and
-Windows installers and creates a draft GitHub release.
+`npm run version:check` before tagging. Pushing a `v*` tag builds Linux, Windows, and macOS installers and creates a draft GitHub release.
 
 ## Support
 

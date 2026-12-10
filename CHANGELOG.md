@@ -7,14 +7,45 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-10
+
+### Added
+- Active table highlight in the sidebar: the open table is marked with an accent color and auto-revealed with scroll-into-view when tabs change.
+- Resizable sidebar (200-560px) with the width restored from local storage.
+- Flat sidebar object list: schemas/databases expand directly to tables and views; routines, triggers, and index sections removed from the tree.
+
+### Changed
+- Result counts moved into the pagination bar (`N rows · X ms`); the query tab keeps its result footer.
+- Connection form and global placeholders dimmed (`--faint` at 55% opacity) so hints no longer look like filled values.
+- MySQL sidebar now opens the profile's default database instead of the first database in the list.
+- Connection action buttons only take layout space on hover/focus, so connection names are never covered by an invisible overlay.
+
+### Security
+- Close read-only bypass via `WITH ... (INSERT/UPDATE/DELETE ...)`: CTEs that modify data are now blocked on read-only sessions.
+- Validate all interpolated DDL fragments (column types, DEFAULT expressions, CHECK clauses, referential actions, index types) against per-engine allow-lists.
+- Error reporting no longer auto-sends every UI error to Discord; query/preview failures are reported explicitly, messages are scrubbed of secrets and DSNs, and only the first line is sent.
+- All mutating backend commands (row CRUD, DDL, schema/database operations) now enforce read-only explicitly instead of relying on the query classifier.
+
+### Fixed
+- Row update/delete with NULL primary-key values now uses `IS NULL` instead of `= NULL` (previously a silent no-op).
+- Switching PostgreSQL databases no longer leaks the old connection pool.
+- `INSERT/UPDATE/DELETE ... RETURNING` results are now returned instead of discarded.
+- `ALTER DATABASE ... RENAME` on PostgreSQL now runs from the `postgres` database instead of the database being renamed.
+- Unknown filter operators and unknown sort columns now return an error instead of silently changing the result set.
+- Failed row counts or PK lookups no longer fail the whole table page (`totalRows` becomes unknown, ordering falls back to unsorted).
+- Closing query tabs with unsaved SQL now asks for confirmation; query tabs rebind to the new session after a database switch.
+- Filter/search `%` and `_` are now treated literally (escaped) in LIKE patterns.
+- Read-only connections now hide or disable mutating controls (add/delete row, structure DDL, truncate/drop menus) instead of failing after the click.
+- Webhook file and connection-profile writes keep mode `0600`; Discord payloads never include raw server error tails.
+
 ## [1.1.0] - 2026-11-02
 
 ### Added
 - Dukungan SSL/TLS Mode & Read-only connection:
   - Opsi koneksi baru: konfigurasi **SSL Mode** (`require`, `verify-ca`, `verify-full`, `disable`) dan **Read-only mode**.
-  - Badge visual `SSL` (hijau) dan `RO` (merah) pada sidebar database profile dan header tab bar.
-  - Proteksi query di backend Rust: memblokir query yang memodifikasi data (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, dll.) saat koneksi berstatus read-only.
-- Smart Faker / Mock Data generator: tombol sparkle (`Fill fake data`) pada inline row insert dan modal insert untuk otomatis mengisi nilai contoh kontekstual cerdas sesuai nama kolom dan tipe datanya.
+  - Badge visual `SSL` (hijau) pada sidebar profil dan badge `RO` (merah) pada sidebar dan header tab.
+  - Proteksi query di backend Rust: memblokir query yang memodifikasi data (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, dll.) saat koneksi berstatus read-only. Catatan: Drop/Rename database belum tersedia di UI; proteksi read-only penuh untuk semua DDL dikuatkan setelah 1.1.0.
+- Smart Faker / Mock Data generator: tombol sparkle (`Fill fake data`) pada inline row insert untuk otomatis mengisi nilai contoh kontekstual cerdas sesuai nama kolom dan tipe datanya.
 - Sidebar schema objects tree: dukungan introspeksi dan tampilan expandable untuk **Tables**, **Routines (Stored Procedures & Functions)**, **Triggers**, dan **Indexes** di sidebar untuk PostgreSQL dan MySQL/MariaDB.
 - Compact column visibility & drag-and-drop reorder: lebar item kolom kini fit-to-text (`width: fit-content`), dilengkapi handle grip icon dan HTML5 drag-and-drop interaktif untuk mengatur urutan kolom secara langsung.
 - Native date, time, datetime-local pickers, and enum dropdowns: input inline (grid) dan modal editor otomatis menyesuaikan tipe data kolom (`date`, `time`, `datetime`/`timestamp`, dan `enum`).

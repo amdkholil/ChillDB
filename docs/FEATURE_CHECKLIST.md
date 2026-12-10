@@ -12,12 +12,12 @@ Dokumen checklist kebutuhan fitur database client modern untuk memandu pengemban
 - [ ] Microsoft SQL Server (MSSQL) support
 - [ ] MongoDB support (NoSQL document viewer)
 - [x] SSH Tunnel (Bastion host via Password / Key)
-- [ ] SSL / TLS Mode selector (Disable, Require, Verify-CA, Verify-Full)
+- [x] SSL / TLS Mode selector (Disable, Require, Verify-CA, Verify-Full)
 - [ ] Connection URL / URI import (e.g., `postgres://user:pass@host:port/db`)
 - [ ] Connection Grouping / Tagging / Color Coding (Prod, Staging, Dev badge)
 - [x] Test connection
 - [x] Multi-database switching pada koneksi aktif
-- [x] Keep-alive / Reconnect otomatis saat koneksi putus
+- [ ] Keep-alive / Reconnect otomatis saat koneksi putus (pool acquire timeout saja, tanpa auto-reconnect)
 
 ---
 
@@ -26,7 +26,7 @@ Dokumen checklist kebutuhan fitur database client modern untuk memandu pengemban
 - [x] Integrasi OS Keyring (GNOME Keyring, KWallet, Windows Credential Manager, macOS Keychain)
 - [x] Auto-purge kredensial saat profil dihapus
 - [ ] Enkripsi cadangan profil (Master Password / Passphrase untuk export config)
-- [ ] Read-only connection mode (mencegah query DML/DDL tidak sengaja pada Production)
+- [x] Read-only connection mode (badge RO + blokir backend untuk row CRUD, query runner, dan semua DDL)
 - [x] Proteksi SQL Injection (identifier quoting & parameterized/escaped literals)
 - [x] Konfirmasi proteksi aksi destruktif (DROP, TRUNCATE, DELETE)
 
@@ -67,12 +67,13 @@ Dokumen checklist kebutuhan fitur database client modern untuk memandu pengemban
 ## 5. SQL Runner & Query Editor
 - [x] Eksekusi single query
 - [ ] Multiple statement execution (menjalankan banyak query berurutan / delimiter `;`)
-- [ ] Run selected query text only (eksekusi teks yang diblok saja)
+- [x] Run selected query text only (eksekusi teks yang diblok saja)
 - [ ] Syntax highlighting & SQL autocomplete / IntelliSense (skema, tabel, kolom, keyword)
-- [ ] Multiple query tabs (tabbed editor)
+- [x] Multiple query tabs (tabbed editor)
 - [ ] Format / Beautify SQL query
 - [ ] Query Execution Plan (EXPLAIN / EXPLAIN ANALYZE visual)
-- [ ] Riwayat query (Query History) & Bookmark / Saved Queries
+- [x] Riwayat query (Query History)
+- [ ] Bookmark / Saved Queries
 - [ ] Cancel running query (abort query berjalan)
 - [x] Pesan error query interaktif dan terarah
 
@@ -80,8 +81,8 @@ Dokumen checklist kebutuhan fitur database client modern untuk memandu pengemban
 
 ## 6. DDL & Manajemen Struktur (Schema Designer)
 - [x] Create Database
-- [x] Drop Database
-- [x] Rename Database
+- [ ] Drop Database (backend saja, belum ada UI)
+- [ ] Rename Database (backend saja, belum ada UI)
 - [x] Create Schema
 - [x] Drop Schema
 - [x] Create Table GUI

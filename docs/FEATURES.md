@@ -59,8 +59,8 @@ Dokumen inventarisasi fitur yang sudah tersedia di ChillDB.
 ## 5. DDL & Manajemen Struktur Database
 - **Operasi Database**:
   - Create Database.
-  - Drop Database.
-  - Rename Database (didukung di PostgreSQL; error tertangani di MySQL/MariaDB).
+  - Drop Database (perintah backend tersedia, belum ada UI).
+  - Rename Database (perintah backend tersedia, belum ada UI; error tertangani di MySQL/MariaDB).
 - **Operasi Skema**:
   - Create Schema.
   - Drop Schema.

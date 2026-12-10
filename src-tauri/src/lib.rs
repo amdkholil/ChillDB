@@ -225,11 +225,14 @@ async fn switch_database(
         ssl_enabled: switched.target.ssl || !switched.target.ssl_mode.is_empty(),
         read_only: switched.target.read_only,
     };
-    state
+    let old = state
         .sessions
         .lock()
         .map_err(|_| "Internal lock error".to_string())?
         .insert(connection_id, Arc::new(switched));
+    if let Some(old) = old {
+        old.pool.close().await;
+    }
     Ok(info)
 }
 

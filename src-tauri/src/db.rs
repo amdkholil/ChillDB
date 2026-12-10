@@ -460,17 +460,33 @@ pub async fn connect_database(session: &Session, database: &str) -> Result<Sessi
     })
 }
 
+fn sanitize_db_error(message: &str) -> String {
+    let mut out = message.to_string();
+    let mut search_from = 0;
+    while let Some(scheme) = out[search_from..].find("://") {
+        let abs = search_from + scheme + 3;
+        if let Some(at) = out[abs..].find('@') {
+            out.replace_range(abs..abs + at, "***");
+            search_from = abs + 4;
+        } else {
+            search_from = abs;
+        }
+    }
+    out.lines().next().unwrap_or("").trim().to_string()
+}
+
 fn friendly_error(label: &str, message: String) -> String {
+    let message = sanitize_db_error(&message);
     if message.contains("password authentication failed")
         || message.contains("Access denied")
         || message.contains("authentication failed")
     {
-        format!("{label}: authentication failed. Check your username and password.\n\n{message}")
+        format!("{label}: authentication failed. Check your username and password.")
     } else if message.contains("Connection refused")
         || message.contains("connection refused")
         || message.contains("tcp connect error")
     {
-        format!("{label}: could not reach the server. Check the host and port.\n\n{message}")
+        format!("{label}: could not reach the server. Check the host and port.")
     } else {
         format!("{label}: {message}")
     }
@@ -986,6 +1002,9 @@ pub async fn table_page(
 
     // 1. Where builder filters
     for f in filters {
+        if f.column.trim().is_empty() {
+            return Err("Filter column is required.".to_string());
+        }
         let col = quote_ident(&f.column, session.kind);
         let part = match f.op.to_uppercase().as_str() {
             "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" => {
@@ -993,31 +1012,44 @@ pub async fn table_page(
                 format!("{col} {} {val}", f.op)
             }
             "LIKE" => {
-                let pattern = format!("%{}%", f.value);
-                let val = sql_literal(&pattern, session.kind);
-                format!("{col} LIKE {val}")
-            }
-            "ILIKE" => {
-                let pattern = format!("%{}%", f.value);
+                let pattern = format!("%{}%", escape_like(&f.value));
                 let val = sql_literal(&pattern, session.kind);
                 match session.kind {
-                    DbKind::Postgres => format!("{col} ILIKE {val}"),
-                    DbKind::Mysql => format!("LOWER({col}) LIKE LOWER({val})"),
+                    DbKind::Postgres => format!("{col} LIKE {val} ESCAPE '\\'"),
+                    DbKind::Mysql => format!("{col} LIKE {val} ESCAPE '\\\\'"),
+                }
+            }
+            "ILIKE" => {
+                let pattern = format!("%{}%", escape_like(&f.value));
+                let val = sql_literal(&pattern, session.kind);
+                match session.kind {
+                    DbKind::Postgres => format!("{col} ILIKE {val} ESCAPE '\\'"),
+                    DbKind::Mysql => {
+                        format!("LOWER({col}) LIKE LOWER({val}) ESCAPE '\\\\'")
+                    }
                 }
             }
             "STARTS_WITH" => {
-                let pattern = format!("{}%", f.value);
+                let pattern = format!("{}%", escape_like(&f.value));
                 let val = sql_literal(&pattern, session.kind);
-                format!("{col} LIKE {val}")
+                match session.kind {
+                    DbKind::Postgres => format!("{col} LIKE {val} ESCAPE '\\'"),
+                    DbKind::Mysql => format!("{col} LIKE {val} ESCAPE '\\\\'"),
+                }
             }
             "ENDS_WITH" => {
-                let pattern = format!("%{}", f.value);
+                let pattern = format!("%{}", escape_like(&f.value));
                 let val = sql_literal(&pattern, session.kind);
-                format!("{col} LIKE {val}")
+                match session.kind {
+                    DbKind::Postgres => format!("{col} LIKE {val} ESCAPE '\\'"),
+                    DbKind::Mysql => format!("{col} LIKE {val} ESCAPE '\\\\'"),
+                }
             }
             "IS NULL" => format!("{col} IS NULL"),
             "IS NOT NULL" => format!("{col} IS NOT NULL"),
-            _ => continue,
+            other => {
+                return Err(format!("Unsupported filter operator: {other}"));
+            }
         };
         where_parts.push(part);
     }
@@ -1025,7 +1057,7 @@ pub async fn table_page(
     // 2. Quick search across text/varchar/char/string columns
     if let Some(query) = search.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let table_cols = describe_table(session, schema, table).await.unwrap_or_default();
-        let pattern = format!("%{query}%");
+        let pattern = format!("%{}%", escape_like(query));
         let val = sql_literal(&pattern, session.kind);
         let mut search_col_parts = Vec::new();
 
@@ -1039,8 +1071,11 @@ pub async fn table_page(
             if is_textual {
                 let quoted_col = quote_ident(&col.name, session.kind);
                 match session.kind {
-                    DbKind::Postgres => search_col_parts.push(format!("{quoted_col}::text ILIKE {val}")),
-                    DbKind::Mysql => search_col_parts.push(format!("LOWER(CAST({quoted_col} AS CHAR)) LIKE LOWER({val})")),
+                    DbKind::Postgres => search_col_parts
+                        .push(format!("{quoted_col}::text ILIKE {val} ESCAPE '\\'")),
+                    DbKind::Mysql => search_col_parts.push(format!(
+                        "LOWER(CAST({quoted_col} AS CHAR)) LIKE LOWER({val}) ESCAPE '\\\\'"
+                    )),
                 }
             }
         }
@@ -1064,6 +1099,13 @@ pub async fn table_page(
 
     // 3. Sorting
     let order = if !sort.is_empty() {
+        let table_cols = describe_table(session, schema, table).await?;
+        let known: Vec<String> = table_cols.iter().map(|c| c.name.clone()).collect();
+        for s in sort {
+            if !known.iter().any(|c| c == &s.column) {
+                return Err(format!("Unknown sort column: {}", s.column));
+            }
+        }
         let clauses = sort
             .iter()
             .map(|s| {
@@ -1075,22 +1117,22 @@ pub async fn table_page(
             .join(", ");
         format!(" ORDER BY {clauses}")
     } else {
-        let keys = primary_keys(session, schema, table).await?;
-        if keys.is_empty() {
-            String::new()
-        } else {
-            let columns = keys
-                .iter()
-                .map(|key| quote_ident(key, session.kind))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(" ORDER BY {columns}")
+        match primary_keys(session, schema, table).await {
+            Ok(keys) if !keys.is_empty() => {
+                let columns = keys
+                    .iter()
+                    .map(|key| quote_ident(key, session.kind))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" ORDER BY {columns}")
+            }
+            _ => String::new(),
         }
     };
 
     let sql = format!("SELECT * FROM {qualified}{where_sql}{order} LIMIT {page_size} OFFSET {offset}");
     let mut result = execute(session, &sql).await?;
-    result.total_rows = Some(count_rows(session, &qualified, &where_clause).await?);
+    result.total_rows = count_rows(session, &qualified, &where_clause).await.ok();
     Ok(result)
 }
 
@@ -1254,6 +1296,260 @@ fn cell_literal(cell: &CellInput, kind: DbKind) -> String {
     }
 }
 
+fn key_condition(cell: &CellInput, kind: DbKind) -> String {
+    match &cell.value {
+        None => format!("{} IS NULL", quote_ident(&cell.column, kind)),
+        Some(_) => format!(
+            "{} = {}",
+            quote_ident(&cell.column, kind),
+            cell_literal(cell, kind)
+        ),
+    }
+}
+
+fn ensure_writable(session: &Session) -> Result<(), String> {
+    if session.target.read_only {
+        return Err(
+            "Database connection is in READ-ONLY mode. Modifications are blocked.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn escape_like(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c == '\\' || c == '%' || c == '_' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn blank_sql_noise(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            out.push(' ');
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    out.push(' ');
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        out.push(' ');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+        } else if c == '"' || c == '`' {
+            let quote = c;
+            out.push(' ');
+            i += 1;
+            while i < chars.len() {
+                out.push(' ');
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if c == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            if i + 1 < chars.len() {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn has_word(blanked_lower: &str, word: &str) -> bool {
+    let mut i = 0;
+    let bytes = blanked_lower.as_bytes();
+    let target = word.as_bytes();
+    while i + target.len() <= bytes.len() {
+        if &bytes[i..i + target.len()] == target {
+            let before = if i == 0 { b' ' } else { bytes[i - 1] };
+            let after = if i + target.len() == bytes.len() {
+                b' '
+            } else {
+                bytes[i + target.len()]
+            };
+            let is_boundary = |b: u8| !(b.is_ascii_alphanumeric() || b == b'_');
+            if is_boundary(before) && is_boundary(after) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_stacked_statements(sql: &str) -> bool {
+    let blanked = blank_sql_noise(sql);
+    match blanked.find(';') {
+        None => false,
+        Some(pos) => blanked[pos + 1..].trim().len() > 0,
+    }
+}
+
+fn cte_is_modifying(sql: &str) -> bool {
+    if leading_keyword(sql) != "with" {
+        return false;
+    }
+    let blanked = blank_sql_noise(sql).to_ascii_lowercase();
+    ["insert", "update", "delete", "merge"].iter().any(|w| has_word(&blanked, w))
+}
+
+fn has_returning_clause(sql: &str) -> bool {
+    let blanked = blank_sql_noise(sql).to_ascii_lowercase();
+    has_word(&blanked, "returning")
+}
+
+fn validate_data_type(data_type: &str, kind: DbKind) -> Result<String, String> {
+    let trimmed = data_type.trim();
+    if trimmed.is_empty() {
+        return Err("A data type is required.".to_string());
+    }
+    if trimmed.len() > 200 {
+        return Err(format!("Data type '{trimmed}' is too long."));
+    }
+    if trimmed.contains(';') || trimmed.contains("--") {
+        return Err(format!("Data type '{trimmed}' contains unsupported characters."));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower
+        .split(|c: char| c == '(' || c == ' ' || c == '[')
+        .next()
+        .unwrap_or("");
+    let allowed: &[&str] = match kind {
+        DbKind::Postgres => &[
+            "integer", "int", "bigint", "smallint", "serial", "bigserial", "numeric",
+            "decimal", "real", "double", "boolean", "bool", "text", "varchar", "char",
+            "character", "date", "time", "timestamp", "timestamptz", "uuid", "json",
+            "jsonb", "bytea", "interval", "money", "inet", "cidr", "macaddr", "bit",
+            "varbit", "enum",
+        ],
+        DbKind::Mysql => &[
+            "int", "integer", "bigint", "smallint", "tinyint", "mediumint", "decimal",
+            "numeric", "float", "double", "boolean", "bool", "varchar", "char", "text",
+            "tinytext", "mediumtext", "longtext", "date", "time", "datetime", "timestamp",
+            "year", "json", "enum", "set", "blob", "tinyblob", "mediumblob", "longblob",
+            "binary", "varbinary", "bit",
+        ],
+    };
+    let bare_identifier = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && trimmed
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false);
+    if allowed.contains(&base) || (kind == DbKind::Postgres && bare_identifier) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!("Unsupported data type '{trimmed}'."))
+    }
+}
+
+fn default_expression(value: &str, kind: DbKind) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("Default value is empty.".to_string());
+    }
+    if trimmed.contains(';') || trimmed.contains("--") || trimmed.contains("/*") {
+        return Err("Default value contains unsupported characters.".to_string());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let safe_word = matches!(
+        upper.as_str(),
+        "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_DATE"
+            | "CURRENT_TIME"
+            | "NOW()"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+    ) || trimmed.parse::<f64>().is_ok()
+        || (upper.starts_with("CURRENT_TIMESTAMP(") && trimmed.ends_with(')'))
+        || (upper.starts_with('\'')
+            && trimmed.ends_with('\'')
+            && trimmed.len() >= 2);
+    if safe_word {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(sql_literal(trimmed, kind))
+    }
+}
+
+fn validate_referential_action(action: &str) -> Result<String, String> {
+    let upper = action.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "CASCADE" | "SET NULL" | "SET DEFAULT" | "RESTRICT" | "NO ACTION" => Ok(upper),
+        _ => Err(format!("Unsupported referential action '{action}'.")),
+    }
+}
+
+fn validate_index_type(index_type: Option<&str>, kind: DbKind) -> Result<String, String> {
+    let raw = index_type.unwrap_or("").trim();
+    if raw.is_empty() {
+        return Ok(match kind {
+            DbKind::Postgres => "BTREE".to_string(),
+            DbKind::Mysql => String::new(),
+        });
+    }
+    let upper = raw.to_ascii_uppercase();
+    let allowed: &[&str] = match kind {
+        DbKind::Postgres => &["BTREE", "HASH", "GIST", "SPGIST", "GIN", "BRIN"],
+        DbKind::Mysql => &["BTREE", "HASH", "FULLTEXT", "SPATIAL"],
+    };
+    if allowed.contains(&upper.as_str()) {
+        Ok(upper)
+    } else {
+        Err(format!("Unsupported index type '{raw}'."))
+    }
+}
+
+fn validate_check_expr(expr: &str) -> Result<String, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("Check constraint requires a condition expression.".to_string());
+    }
+    if trimmed.contains(';') || trimmed.contains("--") || trimmed.contains("/*") {
+        return Err("Check expression contains unsupported characters.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn require_primary_key(
     session: &Session,
     schema: &str,
@@ -1289,9 +1585,7 @@ pub async fn insert_row(
     table: &str,
     cells: &[CellInput],
 ) -> Result<QueryResult, String> {
-    if session.target.read_only {
-        return Err("Database connection is in READ-ONLY mode. Modifications are blocked.".to_string());
-    }
+    ensure_writable(session)?;
     let qualified = qualified_name(schema, table, session.kind);
     let sql = if cells.is_empty() {
         match session.kind {
@@ -1321,9 +1615,7 @@ pub async fn update_row(
     values: &[CellInput],
     keys: &[CellInput],
 ) -> Result<QueryResult, String> {
-    if session.target.read_only {
-        return Err("Database connection is in READ-ONLY mode. Modifications are blocked.".to_string());
-    }
+    ensure_writable(session)?;
     if values.is_empty() {
         return Err("There are no changes to save.".to_string());
     }
@@ -1343,13 +1635,7 @@ pub async fn update_row(
         .join(", ");
     let conditions = keys
         .iter()
-        .map(|cell| {
-            format!(
-                "{} = {}",
-                quote_ident(&cell.column, session.kind),
-                cell_literal(cell, session.kind)
-            )
-        })
+        .map(|cell| key_condition(cell, session.kind))
         .collect::<Vec<_>>()
         .join(" AND ");
 
@@ -1363,21 +1649,13 @@ pub async fn delete_row(
     table: &str,
     keys: &[CellInput],
 ) -> Result<QueryResult, String> {
-    if session.target.read_only {
-        return Err("Database connection is in READ-ONLY mode. Modifications are blocked.".to_string());
-    }
+    ensure_writable(session)?;
     require_primary_key(session, schema, table, keys).await?;
 
     let qualified = qualified_name(schema, table, session.kind);
     let conditions = keys
         .iter()
-        .map(|cell| {
-            format!(
-                "{} = {}",
-                quote_ident(&cell.column, session.kind),
-                cell_literal(cell, session.kind)
-            )
-        })
+        .map(|cell| key_condition(cell, session.kind))
         .collect::<Vec<_>>()
         .join(" AND ");
 
@@ -1391,9 +1669,7 @@ pub async fn delete_rows(
     table: &str,
     rows_keys: &[Vec<CellInput>],
 ) -> Result<QueryResult, String> {
-    if session.target.read_only {
-        return Err("Database connection is in READ-ONLY mode. Modifications are blocked.".to_string());
-    }
+    ensure_writable(session)?;
     if rows_keys.is_empty() {
         return Ok(QueryResult {
             columns: Vec::new(),
@@ -1412,13 +1688,7 @@ pub async fn delete_rows(
         require_primary_key(session, schema, table, keys).await?;
         let clause = keys
             .iter()
-            .map(|cell| {
-                format!(
-                    "{} = {}",
-                    quote_ident(&cell.column, session.kind),
-                    cell_literal(cell, session.kind)
-                )
-            })
+            .map(|cell| key_condition(cell, session.kind))
             .collect::<Vec<_>>()
             .join(" AND ");
         row_condition_clauses.push(format!("({clause})"));
@@ -1696,9 +1966,11 @@ pub async fn create_index(
     table: &str,
     input: CreateIndexInput,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     if input.columns.is_empty() {
         return Err("Index requires at least one column.".to_string());
     }
+    let validated_type = validate_index_type(input.index_type.as_deref(), session.kind)?;
     let index_name = if input.name.trim().is_empty() {
         format!("idx_{table}_{}", input.columns.join("_"))
     } else {
@@ -1718,16 +1990,15 @@ pub async fn create_index(
 
     let sql = match session.kind {
         DbKind::Postgres => {
-            let itype = input.index_type.as_deref().unwrap_or("BTREE");
-            format!("CREATE {unique}INDEX {idx_q} ON {table_q} USING {itype} ({cols})")
+            format!("CREATE {unique}INDEX {idx_q} ON {table_q} USING {validated_type} ({cols})")
         }
         DbKind::Mysql => {
-            let itype = match input.index_type.as_deref() {
-                Some("HASH") => " USING HASH",
-                Some("FULLTEXT") => {
+            let itype = match validated_type.as_str() {
+                "HASH" => " USING HASH",
+                "FULLTEXT" => {
                     return execute(session, &format!("CREATE FULLTEXT INDEX {idx_q} ON {table_q} ({cols})")).await;
                 }
-                Some("SPATIAL") => {
+                "SPATIAL" => {
                     return execute(session, &format!("CREATE SPATIAL INDEX {idx_q} ON {table_q} ({cols})")).await;
                 }
                 _ => "",
@@ -1751,7 +2022,7 @@ pub async fn drop_index(
     }
     let sql = match session.kind {
         DbKind::Postgres => {
-            format!("DROP INDEX {}", qualified_name(schema, name, session.kind))
+            format!("DROP INDEX IF EXISTS {}", qualified_name(schema, name, session.kind))
         }
         DbKind::Mysql => {
             format!("DROP INDEX {} ON {}", quote_ident(name, session.kind), qualified_name(schema, table, session.kind))
@@ -1766,6 +2037,7 @@ pub async fn create_constraint(
     table: &str,
     input: CreateConstraintInput,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let table_q = qualified_name(schema, table, session.kind);
     let cname_clause = if input.name.trim().is_empty() {
         String::new()
@@ -1782,10 +2054,7 @@ pub async fn create_constraint(
             format!("ALTER TABLE {table_q} ADD {cname_clause}UNIQUE ({cols})")
         }
         "CHECK" => {
-            let expr = input.check_clause.as_deref().unwrap_or("").trim();
-            if expr.is_empty() {
-                return Err("Check constraint requires a condition expression.".to_string());
-            }
+            let expr = validate_check_expr(input.check_clause.as_deref().unwrap_or(""))?;
             format!("ALTER TABLE {table_q} ADD {cname_clause}CHECK ({expr})")
         }
         "FOREIGN KEY" | "FOREIGN_KEY" => {
@@ -1805,12 +2074,12 @@ pub async fn create_constraint(
             let mut s = format!("ALTER TABLE {table_q} ADD {cname_clause}FOREIGN KEY ({cols}) REFERENCES {ref_q} ({fcols})");
             if let Some(od) = input.on_delete.as_deref() {
                 if !od.trim().is_empty() {
-                    s.push_str(&format!(" ON DELETE {od}"));
+                    s.push_str(&format!(" ON DELETE {}", validate_referential_action(od)?));
                 }
             }
             if let Some(ou) = input.on_update.as_deref() {
                 if !ou.trim().is_empty() {
-                    s.push_str(&format!(" ON UPDATE {ou}"));
+                    s.push_str(&format!(" ON UPDATE {}", validate_referential_action(ou)?));
                 }
             }
             s
@@ -1828,6 +2097,7 @@ pub async fn drop_constraint(
     constraint_name: &str,
     constraint_type: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let name = constraint_name.trim();
     if name.is_empty() {
         return Err("Constraint name is required.".to_string());
@@ -1923,12 +2193,15 @@ pub async fn list_foreign_keys(
 
 fn column_definition(column: &NewColumn, kind: DbKind) -> Result<String, String> {
     let name = column.name.trim();
-    let data_type = column.data_type.trim();
+    let data_type = validate_data_type(&column.data_type, kind).map_err(|e| {
+        if column.data_type.trim().is_empty() {
+            format!("A data type is required for column '{name}'.")
+        } else {
+            e
+        }
+    })?;
     if name.is_empty() {
         return Err("Column name is required.".to_string());
-    }
-    if data_type.is_empty() {
-        return Err(format!("A data type is required for column '{name}'."));
     }
     let mut definition = format!("{} {data_type}", quote_ident(name, kind));
     if !column.nullable {
@@ -1940,7 +2213,7 @@ fn column_definition(column: &NewColumn, kind: DbKind) -> Result<String, String>
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        definition.push_str(&format!(" DEFAULT {default}"));
+        definition.push_str(&format!(" DEFAULT {}", default_expression(default, kind)?));
     }
     Ok(definition)
 }
@@ -1951,6 +2224,7 @@ pub async fn create_table(
     table: &str,
     columns: &[NewColumn],
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     if columns.is_empty() {
         return Err("Add at least one column.".to_string());
     }
@@ -1985,6 +2259,7 @@ pub async fn drop_table(
     schema: &str,
     table: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let sql = format!(
         "DROP TABLE {}",
         qualified_name(schema, table, session.kind)
@@ -1997,6 +2272,7 @@ pub async fn truncate_table(
     schema: &str,
     table: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let sql = format!(
         "TRUNCATE TABLE {}",
         qualified_name(schema, table, session.kind)
@@ -2010,6 +2286,7 @@ pub async fn rename_table(
     table: &str,
     new_name: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let new_name = new_name.trim();
     if new_name.is_empty() {
         return Err("New table name is required.".to_string());
@@ -2028,6 +2305,7 @@ pub async fn add_column(
     table: &str,
     column: &NewColumn,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     if column.primary_key {
         return Err("Primary keys can only be defined when creating a table.".to_string());
     }
@@ -2076,7 +2354,7 @@ pub async fn edit_column(
     let data_type = if data_type.is_empty() {
         current.type_name.clone()
     } else {
-        data_type.to_string()
+        validate_data_type(data_type, session.kind)?
     };
 
     let provided_default = edit
@@ -2139,7 +2417,8 @@ pub async fn edit_column(
             if default_changed {
                 let sql = match &provided_default {
                     Some(value) => format!(
-                        "ALTER TABLE {qualified} ALTER COLUMN {target} SET DEFAULT {value}"
+                        "ALTER TABLE {qualified} ALTER COLUMN {target} SET DEFAULT {}",
+                        default_expression(value, session.kind)?
                     ),
                     None => format!(
                         "ALTER TABLE {qualified} ALTER COLUMN {target} DROP DEFAULT"
@@ -2178,7 +2457,7 @@ pub async fn edit_column(
             definition.push_str(if edit.nullable { " NULL" } else { " NOT NULL" });
             if let Some(default) = &provided_default {
                 definition.push_str(" DEFAULT ");
-                definition.push_str(default);
+                definition.push_str(&default_expression(default, session.kind)?);
             }
             if current.auto_increment {
                 definition.push_str(" AUTO_INCREMENT");
@@ -2198,6 +2477,7 @@ pub async fn drop_column(
     table: &str,
     column: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     if column.trim().is_empty() {
         return Err("Column name is required.".to_string());
     }
@@ -2214,6 +2494,7 @@ pub async fn create_schema(
     database: &str,
     name: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let name = name.trim();
     let database = database.trim();
     if name.is_empty() {
@@ -2253,6 +2534,7 @@ pub async fn create_schema(
 }
 
 pub async fn drop_schema(session: &Session, schema: &str) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let schema = schema.trim();
     if schema.is_empty() {
         return Err("Schema name is required.".to_string());
@@ -2270,6 +2552,7 @@ pub async fn drop_schema(session: &Session, schema: &str) -> Result<QueryResult,
 }
 
 pub async fn create_database(session: &Session, name: &str) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let name = name.trim();
     if name.is_empty() {
         return Err("Database name is required.".to_string());
@@ -2279,6 +2562,7 @@ pub async fn create_database(session: &Session, name: &str) -> Result<QueryResul
 }
 
 pub async fn drop_database(session: &Session, name: &str) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let name = name.trim();
     if name.is_empty() {
         return Err("Database name is required.".to_string());
@@ -2292,6 +2576,7 @@ pub async fn rename_database(
     name: &str,
     new_name: &str,
 ) -> Result<QueryResult, String> {
+    ensure_writable(session)?;
     let name = name.trim();
     let new_name = new_name.trim();
     if name.is_empty() || new_name.is_empty() {
@@ -2306,12 +2591,38 @@ pub async fn rename_database(
                 .to_string(),
         ),
         DbKind::Postgres => {
+            if name == session.database {
+                return Err(
+                    "Disconnect from this database before renaming it.".to_string(),
+                );
+            }
+            let mut target = session.target.clone();
+            target.database = "postgres".to_string();
+            let url = connection_url(&target, &session.password)?;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(12))
+                .connect(&url)
+                .await
+                .map_err(|e| format!("Could not connect to database \"postgres\": {e}"))?;
+            let temp = Session {
+                profile_id: session.profile_id.clone(),
+                kind: session.kind,
+                database: "postgres".to_string(),
+                server_version: session.server_version.clone(),
+                pool: DbPool::Postgres(pool),
+                target,
+                password: session.password.clone(),
+                _tunnel: session._tunnel.clone(),
+            };
             let sql = format!(
                 "ALTER DATABASE {} RENAME TO {}",
                 quote_ident(name, session.kind),
                 quote_ident(new_name, session.kind)
             );
-            execute(session, &sql).await
+            let result = execute(&temp, &sql).await;
+            temp.pool.close().await;
+            result
         }
     }
 }
@@ -2431,10 +2742,21 @@ pub async fn dump_database_sql(
 
 pub async fn execute(session: &Session, sql: &str) -> Result<QueryResult, String> {
     let started = Instant::now();
-    let returning_rows = is_row_returning(sql);
+    if has_stacked_statements(sql) {
+        return Err("Only one statement can run at a time.".to_string());
+    }
+    let keyword = leading_keyword(sql);
+    let modifying_cte = cte_is_modifying(sql);
+    let returning_rows = is_row_returning(sql) || has_returning_clause(sql);
 
-    if session.target.read_only && !returning_rows {
-        return Err("Database connection is in READ-ONLY mode. Modifications are blocked.".to_string());
+    if session.target.read_only {
+        let read_only_statement = matches!(
+            keyword.as_str(),
+            "select" | "show" | "explain" | "describe" | "desc" | "values" | "table"
+        ) || (keyword == "with" && !modifying_cte);
+        if !read_only_statement {
+            return Err("Database connection is in READ-ONLY mode. Modifications are blocked.".to_string());
+        }
     }
 
     match &session.pool {

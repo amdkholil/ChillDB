@@ -237,18 +237,44 @@ button {
 
 .body {
   display: grid;
-  grid-template-columns: 292px 1fr;
+  grid-template-columns: minmax(200px, auto) minmax(0, 1fr);
   min-height: 0;
 }
 
 /* ---------------------------------------------------------------- sidebar */
 
 .sidebar {
+  --sidebar-width: 292px;
+  width: var(--sidebar-width);
+  min-width: 200px;
+  max-width: 560px;
+  flex-shrink: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   min-height: 0;
   border-right: 1px solid var(--border);
   background: var(--panel);
+  position: relative;
+}
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 7px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 5;
+}
+.sidebar-resizer:hover::after,
+.sidebar-resizer.dragging::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: var(--accent);
 }
 
 .sidebar-head {
@@ -450,6 +476,7 @@ button {
 .conn-text {
   display: flex;
   flex-direction: column;
+  flex: 1;
   min-width: 0;
   line-height: 1.25;
 }
@@ -509,14 +536,14 @@ button {
 }
 
 .conn-actions {
-  display: flex;
+  display: none;
   gap: 1px;
   padding-right: 4px;
-  opacity: 0;
-  transition: opacity 0.14s ease;
+  flex: 0 0 auto;
 }
-.conn-row:hover .conn-actions {
-  opacity: 1;
+.conn-row:hover .conn-actions,
+.conn-row:focus-within .conn-actions {
+  display: flex;
 }
 
 .conn-error {
@@ -560,6 +587,13 @@ button {
 .tree-row:hover {
   background: var(--panel-2);
   color: var(--text);
+}
+.tree-row.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tree-row.active .tree-icon {
+  color: var(--accent);
 }
 .tree-row.nested {
   padding-left: 34px;
@@ -1014,10 +1048,21 @@ kbd {
   top: 0;
   z-index: 2;
 }
-.result-meta strong {
+.result-footer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.result-footer strong {
   color: var(--text);
 }
 .result-meta .dot,
+.result-footer .dot,
 .history-meta .dot {
   color: var(--faint);
 }
@@ -1462,6 +1507,20 @@ table.grid tbody tr:hover td.select-cell {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
+.field input::placeholder,
+.field textarea::placeholder,
+.sidebar-search input::placeholder,
+.filter-val::placeholder,
+.table-data-search::placeholder,
+.draft-input::placeholder,
+.grid input::placeholder,
+.grid textarea::placeholder,
+.add-field-grid input::placeholder,
+.modal input::placeholder,
+.modal textarea::placeholder {
+  color: var(--faint);
+  opacity: 0.55;
+}
 .field small {
   color: var(--faint);
   font-size: 11px;
@@ -1685,6 +1744,12 @@ table.grid tbody tr:hover td.select-cell {
 .table-count {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+.table-count strong {
+  color: var(--text);
+}
+.table-count .dot {
+  color: var(--faint);
 }
 .page-info {
   min-width: 92px;
