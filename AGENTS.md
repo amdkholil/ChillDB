@@ -18,12 +18,16 @@ opt-in saved passwords live in the operating system credential store.
 | Install dependencies  | `npm ci`                                             |
 | Frontend build        | `npm run build`                                      |
 | Rust check            | `cargo check --manifest-path src-tauri/Cargo.toml`   |
+| Rust tests            | `cargo test --manifest-path src-tauri/Cargo.toml`    |
 | Run the app           | `npm run tauri dev`                                  |
 | Version consistency   | `npm run version:check`                              |
 | Set the next version  | `npm run version:set -- X.Y.Z`                       |
 
-There is no automated test suite yet. For behavior changes, run both build
-commands and, when possible, launch the app and exercise the affected flow.
+Rust unit tests live in `src-tauri` (`#[cfg(test)]`, e.g. in `db.rs`)
+and run in CI, together with `cargo fmt --check` and
+`cargo clippy -- -D warnings` as required checks. For behavior changes,
+run both build commands plus the Rust tests and, when possible, launch
+the app and exercise the affected flow.
 
 On Linux, the app can require an X11 backend:
 
@@ -130,8 +134,9 @@ Release procedure:
 3. Replace the generated `TODO:` line in `CHANGELOG.md` with accurate notes
    under `Added`, `Changed`, `Fixed`, `Removed`, or `Security`.
 4. Run `npm run version:check`.
-5. Run `npm run build` and
-   `cargo check --manifest-path src-tauri/Cargo.toml`.
+5. Run `npm run build`,
+   `cargo check --manifest-path src-tauri/Cargo.toml`, and
+   `cargo test --manifest-path src-tauri/Cargo.toml`.
 6. Commit the version bump and changelog together, for example
    `Release vX.Y.Z`.
 7. Create and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
