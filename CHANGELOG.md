@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-16
+
+### Fixed
+- Align Tauri Rust crates with the frontend packages (`tauri` 2.13, `plugin-dialog` 2.9) so release builds pass the version-parity check; add a `check-tauri` guard to CI and the release workflow to catch mismatches early.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added

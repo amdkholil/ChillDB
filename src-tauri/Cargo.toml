@@ -1,6 +1,6 @@
 [package]
 name = "chilldb"
-version = "1.3.0"
+version = "1.3.1"
 description = "A chill SQL client for MySQL/MariaDB and PostgreSQL"
 authors = ["ChillDB"]
 edition = "2021"
