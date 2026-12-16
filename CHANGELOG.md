@@ -7,7 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-16
+
 ### Added
+- SQLite local database support: file profiles with a file picker and version probe on connect, single-schema browser layout, pagination and sorting on the SQLite dialect, DDL mapped to SQLite limits, and SQL dump export.
+- Turso remote support: `libsql://` / `turso://` DSN parsing, Hrana pipeline transport with the auth token stored in the OS keychain, verified live against a real Turso database for connect, read, and row insert.
 - Row insert toolbar now swaps Add row for explicit Submit and Cancel buttons while a draft row is open, so saving a new row no longer depends on discovering the in-grid icon or the Ctrl+Enter shortcut.
 
 ### Changed
