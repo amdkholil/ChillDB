@@ -21,6 +21,7 @@ import type {
   Profile,
   QueryTab,
   QueryResult,
+  SettingsTab,
   SortColumn,
   StructureTab,
   TableColumn,
@@ -71,6 +72,38 @@ function activeTab(): ViewTab | undefined {
 
 function defaultPort(kind: DbKind): number {
   return kind === "postgres" ? 5432 : 3306;
+}
+
+function dbKindLabel(kind: DbKind): string {
+  switch (kind) {
+    case "postgres":
+      return "PostgreSQL";
+    case "mysql":
+      return "MySQL";
+    case "sqlite":
+      return "SQLite";
+  }
+}
+
+function dbKindBadge(kind: DbKind): string {
+  switch (kind) {
+    case "postgres":
+      return "PG";
+    case "mysql":
+      return "MY";
+    case "sqlite":
+      return "LT";
+  }
+}
+
+function profileTargetText(profile: Profile): string {
+  if (profile.kind === "sqlite") {
+    if (profile.sqliteRemote) {
+      return profile.remoteUrl || "(no URL)";
+    }
+    return profile.filePath || ":memory:";
+  }
+  return `${profile.host}:${profile.port}${profile.database ? ` · ${profile.database}` : ""}`;
 }
 
 function connectionReadOnly(profileId: string): boolean {
@@ -234,6 +267,7 @@ function renderShell(): void {
         <button class="btn ghost" data-action="history">${icons.history} History</button>
         <button class="btn ghost" data-action="new-query">${icons.terminal} New query</button>
         <button class="btn primary" data-action="add-connection">${icons.plus} New connection</button>
+        <button class="icon-btn" data-action="open-settings" title="Settings">${icons.gear}</button>
       </header>
       <div class="body">
         <aside class="sidebar" id="sidebar">
@@ -333,9 +367,14 @@ let tableSearchTimer: number | undefined;
 let tableSearchSeq = 0;
 let searchConnectionId: string | null = null;
 
+function activeProfileId(): string | undefined {
+  const tab = activeTab();
+  return tab && tab.type !== "settings" ? tab.profileId : undefined;
+}
+
 function searchConnection(): ConnectionState | undefined {
   return (
-    (activeTab() ? conns.get(activeTab()!.profileId) : undefined) ||
+    (activeProfileId() ? conns.get(activeProfileId()!) : undefined) ||
     (lastProfileId ? conns.get(lastProfileId) : undefined) ||
     [...conns.values()][0]
   );
@@ -441,7 +480,7 @@ function profileRow(profile: Profile): string {
               ${profile.ssl || profile.sslMode && profile.sslMode !== "disable" ? `<span class="badge-tag ssl" title="SSL/TLS enabled">${icons.shield} SSL</span>` : ""}
               ${profile.readOnly ? `<span class="badge-tag readonly" title="Read-only mode">${icons.lock} RO</span>` : ""}
             </span>
-            <span class="conn-meta">${esc(profile.host)}:${profile.port}${profile.database ? ` · ${esc(profile.database)}` : ""}</span>
+            <span class="conn-meta">${esc(profileTargetText(profile))}</span>
           </span>
           ${connected ? '<span class="status-dot" title="Connected"></span>' : ""}
         </button>
@@ -488,15 +527,26 @@ function schemasSectionHtml(
   if (schemas.length === 0) {
     return `<div class="tree-loading">No ${label}s found</div>`;
   }
+  const caption =
+    profile.kind === "sqlite"
+      ? profile.sqliteRemote
+        ? "Remote (URL)"
+        : "Local file"
+      : `${schemas.length} ${label}${schemas.length > 1 ? "s" : ""}`;
 
   return `
     <div class="tree-caption">
-      <span>${schemas.length} ${label}${schemas.length > 1 ? "s" : ""}</span>
+      <span>${caption}</span>
       <span class="spacer"></span>
       <button class="icon-btn tiny" title="Refresh ${label}s" data-action="refresh-schemas" data-id="${esc(profile.id)}">${icons.refresh}</button>
       ${
         profile.kind === "mysql"
           ? `<button class="icon-btn tiny" title="New database" data-action="create-database" data-id="${esc(profile.id)}">${icons.plus}</button>`
+          : ""
+      }
+      ${
+        profile.kind === "sqlite"
+          ? `<span class="tag">${profile.sqliteRemote ? "url" : "db"}</span>`
           : ""
       }
     </div>
@@ -636,11 +686,13 @@ function renderTabbar(): void {
               ? icons.table
               : tab.type === "structure"
                 ? icons.columns
-                : icons.plus
+                : tab.type === "settings"
+                  ? icons.gear
+                  : icons.plus
         }</span>
         <span class="tab-title">
           ${esc(tab.title)}
-          ${conns.get(tab.profileId)?.profile.readOnly ? `<span class="badge-tag readonly" title="Read-only mode">${icons.lock} RO</span>` : ""}
+          ${tab.type !== "settings" && conns.get(tab.profileId)?.profile.readOnly ? `<span class="badge-tag readonly" title="Read-only mode">${icons.lock} RO</span>` : ""}
         </span>
         <button class="tab-close" title="Close" data-action="close-tab" data-tab-id="${tab.id}">${icons.x}</button>
       </div>
@@ -674,6 +726,7 @@ function renderWorkspace(): void {
   if (tab.type === "query") renderQueryTab(ws, tab);
   else if (tab.type === "table") renderTableTab(ws, tab);
   else if (tab.type === "structure") renderStructureTab(ws, tab);
+  else if (tab.type === "settings") renderSettingsTab(ws, tab);
   else renderCreateTableTab(ws, tab);
 }
 
@@ -736,12 +789,12 @@ function renderQueryTab(ws: HTMLDivElement, tab: QueryTab): void {
   editor?.focus();
 }
 
-function filterBarHtml(tab: TableTab): string {
-  if (!tab.filterOpen) return "";
-  const cols = tab.columns ?? [];
-  const rows = tab.filters
-    .map(
-      (f, i) => `
+function filterRowHtml(
+  f: FilterCondition,
+  i: number,
+  cols: TableColumn[],
+): string {
+  return `
       <div class="filter-row" data-filter-index="${i}">
         <select class="select small filter-col" data-idx="${i}">
           ${cols
@@ -779,21 +832,38 @@ function filterBarHtml(tab: TableTab): string {
         }
         <button type="button" class="icon-btn small filter-del" data-idx="${i}" title="Remove filter">${icons.x}</button>
       </div>
-    `,
-    )
-    .join("");
+    `;
+}
 
+function filterBarHtml(tab: TableTab): string {
+  if (!tab.filterOpen) return "";
+  const cols = tab.columns ?? [];
+  const rowList = tab.filters.map((f, i) => filterRowHtml(f, i, cols));
+  const firstRow = rowList.length > 0
+    ? rowList[0]
+    : `
+      <div class="filter-row" data-filter-index="-1">
+        <select class="select small filter-col" disabled>
+          <option>\u2014</option>
+        </select>
+        <select class="select small filter-op" disabled>
+          <option>=</option>
+        </select>
+        <input class="filter-val" disabled value="" placeholder="Add a condition first" />
+      </div>
+    `;
+const restRows = rowList.slice(1).join("");
   return `
     <div class="filter-bar">
-      <div class="filter-bar-header">
-        <span class="filter-title">WHERE Filters</span>
-        <button type="button" class="btn ghost small" id="btn-add-filter">${icons.plus} Add condition</button>
-        <span class="spacer"></span>
-        <button type="button" class="btn primary small" id="btn-apply-filters">Apply</button>
-        <button type="button" class="btn ghost small" id="btn-clear-filters">Clear all</button>
-      </div>
       <div class="filter-rows-list">
-        ${rows.length === 0 ? `<div class="filter-empty">No filters applied. Click "Add condition" to filter rows.</div>` : rows}
+        <div class="filter-row filter-combined-row">
+          <div class="filter-first-slot">${firstRow}</div>
+          <span class="spacer"></span>
+          <button type="button" class="btn ghost small filter-add-btn" id="btn-add-filter" title="Add condition">${icons.plus}</button>
+          <button type="button" class="btn primary small filter-run-btn" id="btn-apply-filters" title="Apply filters">${icons.search}</button>
+          <button type="button" class="btn warn small" id="btn-clear-filters">Clear</button>
+        </div>
+        ${restRows}
       </div>
     </div>
   `;
@@ -841,11 +911,24 @@ function columnConfigHtml(tab: TableTab): string {
   `;
 }
 
+function rowActionsHtml(tab: TableTab): string {
+  if (tab.isView || connectionReadOnly(tab.profileId)) return `<span class="tag">view</span>`;
+  if (tab.draftNewRow != null) {
+    return `
+      <button class="btn primary" data-action="submit-draft-row" title="Submit new row (Ctrl+Enter)">${icons.check} Submit</button>
+      <button class="btn ghost" data-action="cancel-draft-row" title="Discard draft row (Esc)">${icons.x} Cancel</button>
+      <button class="btn danger" id="btn-delete-row" data-action="delete-row">${icons.trash} Delete</button>
+      <span class="toolbar-sep"></span>`;
+  }
+  return `
+    <button class="btn" data-action="insert-row">${icons.plus} Add row</button>
+    <button class="btn danger" id="btn-delete-row" data-action="delete-row">${icons.trash} Delete</button>
+    <span class="toolbar-sep"></span>`;
+}
+
 function renderTableTab(ws: HTMLDivElement, tab: TableTab): void {
   const conn = conns.get(tab.profileId);
   const kind = conn?.profile.kind ?? "postgres";
-  const editable = !tab.isView && !connectionReadOnly(tab.profileId);
-  const hasFilterActive = tab.filters.length > 0;
   const hasColConfigActive = tab.hiddenColumns.size > 0 || tab.columnOrder.length > 0;
 
   ws.innerHTML = `
@@ -871,23 +954,17 @@ function renderTableTab(ws: HTMLDivElement, tab: TableTab): void {
               : ""
           }
         </div>
-        <button class="btn ${tab.filterOpen || hasFilterActive ? "active" : ""}" id="btn-toggle-filter" title="Filter builder">
-          ${icons.filter} Filter${hasFilterActive ? ` (${tab.filters.length})` : ""}
+        <button class="btn" id="btn-toggle-filter" title="Filter builder">
+          ${icons.filter} Filter
         </button>
         <button class="btn ${tab.columnConfigOpen || hasColConfigActive ? "active" : ""}" id="btn-toggle-col-config" title="Columns order & visibility">
           ${icons.columns} Columns${tab.hiddenColumns.size > 0 ? ` (-${tab.hiddenColumns.size})` : ""}
         </button>
         ${tab.sort.length > 0 ? `<button class="btn ghost small" id="btn-clear-sort" title="Clear sorting">Reset Sort (${tab.sort.length})</button>` : ""}
         <span class="spacer"></span>
-        ${
-          editable
-            ? `
-          <button class="btn" data-action="insert-row">${icons.plus} Add row</button>
-          <button class="btn danger" id="btn-delete-row" data-action="delete-row">${icons.trash} Delete</button>
-          <span class="toolbar-sep"></span>
-        `
-            : `<span class="tag">view</span>`
-        }
+        <span id="row-actions">
+          ${rowActionsHtml(tab)}
+        </span>
         <button class="btn" id="btn-refresh" data-action="refresh-table">${icons.refresh} Refresh</button>
       </div>
       <div class="table-col-config-container" id="table-col-config-container">${columnConfigHtml(tab)}</div>
@@ -907,7 +984,7 @@ function renderTableTab(ws: HTMLDivElement, tab: TableTab): void {
             )
             .join("")}
         </select>
-        <span class="db-kind-tag">${kind === "postgres" ? "PostgreSQL" : "MySQL"}</span>
+        <span class="db-kind-tag">${dbKindLabel(kind)}</span>
       </div>
     </div>
   `;
@@ -937,9 +1014,13 @@ function renderTableTab(ws: HTMLDivElement, tab: TableTab): void {
   // Filter toggle handler
   byId<HTMLButtonElement>("btn-toggle-filter")?.addEventListener("click", () => {
     tab.filterOpen = !tab.filterOpen;
+    if (tab.filterOpen && tab.filters.length === 0 && tab.columns && tab.columns.length > 0) {
+      tab.filters = [{ column: tab.columns[0].name, op: "=", value: "" }];
+    }
     const container = byId<HTMLDivElement>("table-filter-container");
     if (container) container.innerHTML = filterBarHtml(tab);
     attachFilterEvents(tab);
+    updateTableToolbar(tab);
   });
 
   // Column config toggle handler
@@ -1178,6 +1259,13 @@ function updateTableToolbar(tab: TableTab): void {
     const selCount = tab.selectedRows.size > 0 ? tab.selectedRows.size : (tab.selectedRow !== null ? 1 : 0);
     del.disabled = tab.loading || selCount === 0;
     del.innerHTML = `${icons.trash} Delete${selCount > 1 ? ` (${selCount})` : ""}`;
+  }
+
+  const toggleFilter = byId<HTMLButtonElement>("btn-toggle-filter");
+  if (toggleFilter) {
+    const hasFilterActive = tab.filters.length > 0;
+    toggleFilter.classList.toggle("active", tab.filterOpen || hasFilterActive);
+    toggleFilter.innerHTML = `${icons.filter} Filter${hasFilterActive ? ` (${tab.filters.length})` : ""}`;
   }
 }
 
@@ -1612,6 +1700,25 @@ function columnTypes(kind: DbKind): string[] {
       "bytea",
     ];
   }
+  if (kind === "sqlite") {
+    return [
+      "integer",
+      "bigint",
+      "real",
+      "double",
+      "numeric",
+      "boolean",
+      "text",
+      "varchar(255)",
+      "char(1)",
+      "date",
+      "time",
+      "datetime",
+      "timestamp",
+      "blob",
+      "json",
+    ];
+  }
   return [
     "int",
     "bigint",
@@ -1698,7 +1805,7 @@ function renderStructureTab(ws: HTMLDivElement, tab: StructureTab): void {
         <span class="spacer"></span>
         ${readOnly ? `<span class="tag ro">read-only</span>` : ""}
         <button class="btn" id="btn-refresh-structure">${icons.refresh} Refresh</button>
-        <span class="db-kind-tag">${kind === "postgres" ? "PostgreSQL" : "MySQL"}</span>
+        <span class="db-kind-tag">${dbKindLabel(kind)}</span>
       </div>
       <div class="structure-panel">
         <div class="structure-tabs">
@@ -2662,14 +2769,14 @@ function getOrderedColumns(
   const added = new Set<string>();
 
   for (const name of columnOrder) {
-    if (map.has(name) && !hiddenColumns.has(name)) {
+    if (map.has(name) && !hiddenColumns.has(name) && name !== "__rowid") {
       result.push(map.get(name)!);
       added.add(name);
     }
   }
 
   allColumns.forEach((c, i) => {
-    if (!added.has(c.name) && !hiddenColumns.has(c.name)) {
+    if (!added.has(c.name) && !hiddenColumns.has(c.name) && c.name !== "__rowid") {
       result.push({ column: c, originalIndex: i });
     }
   });
@@ -2905,10 +3012,16 @@ function cellHtml(value: unknown, columnIndex: number, fk?: ForeignKeyRef): stri
 }
 
 function updateResultPanel(tab: ViewTab): void {
-  if (tab.type === "structure" || tab.type === "create-table") return;
+  if (tab.type === "structure" || tab.type === "create-table" || tab.type === "settings") return;
   if (activeTab() !== tab) return;
   const panel = byId<HTMLDivElement>("result-panel");
   if (panel) panel.innerHTML = resultPanelHtml(tab);
+}
+
+function updateRowActions(tab: TableTab): void {
+  if (activeTab() !== tab) return;
+  const el = byId<HTMLSpanElement>("row-actions");
+  if (el) el.innerHTML = rowActionsHtml(tab);
 }
 
 function setRunButton(running: boolean): void {
@@ -3208,6 +3321,16 @@ function rowByColumn(
   return values;
 }
 
+function sqliteRowId(tab: TableTab, row: unknown[]): string | null {
+  const conn = conns.get(tab.profileId);
+  if (conn?.profile.kind !== "sqlite") return null;
+  const idx = tab.result?.columns.findIndex((c) => c.name === "__rowid") ?? -1;
+  if (idx < 0 || !row) return null;
+  const v = row[idx];
+  return v === null || v === undefined ? null : String(v);
+}
+
+
 function openRowEditor(tab: TableTab, mode: "insert" | "edit"): void {
   if (tab.isView) {
     toast("Views are read-only", "error");
@@ -3235,7 +3358,12 @@ function openRowEditor(tab: TableTab, mode: "insert" | "edit"): void {
       return;
     }
 
-    if (mode === "edit" && !columns.some((column) => column.primaryKey)) {
+    const connKind = conns.get(tab.profileId)?.profile.kind;
+    const rowIdKind = connKind === "sqlite";
+    const modalRowId = mode === "edit" && rowIdKind && !columns.some((column) => column.primaryKey)
+      ? sqliteRowId(tab, original ?? [])
+      : null;
+    if (mode === "edit" && !columns.some((column) => column.primaryKey) && modalRowId === null) {
       toast("This table has no primary key, so rows cannot be edited safely", "error");
       return;
     }
@@ -3430,15 +3558,19 @@ function openRowEditor(tab: TableTab, mode: "insert" | "edit"): void {
         return;
       }
 
-      const keys: CellInput[] = columns
-        .filter((column) => column.primaryKey)
-        .map((column) => ({
-          column: column.name,
-          value:
-            mode === "edit"
-              ? cellToInput(current.get(column.name))
-              : null,
-        }));
+      const keys: CellInput[] = columns.some((column) => column.primaryKey)
+        ? columns
+            .filter((column) => column.primaryKey)
+            .map((column) => ({
+              column: column.name,
+              value:
+                mode === "edit"
+                  ? cellToInput(current.get(column.name))
+                  : null,
+            }))
+        : modalRowId !== null
+          ? [{ column: "rowid", value: modalRowId }]
+          : [];
 
       if (
         mode === "edit" &&
@@ -3518,6 +3650,7 @@ async function saveDraftRow(tab: TableTab): Promise<void> {
     const count = res.rowsAffected ?? 1;
     toast(`${count} row added`, "success");
     tab.draftNewRow = null;
+    updateRowActions(tab);
     await loadPreview(tab);
   } catch (error) {
     toast(errorMessage(error), "error");
@@ -3565,7 +3698,10 @@ async function beginInlineEdit(
     toast("Primary key columns cannot be edited inline", "error");
     return;
   }
-  if (!columns.some((item) => item.primaryKey)) {
+  const inlineRowId = !columns.some((item) => item.primaryKey)
+    ? sqliteRowId(tab, row)
+    : null;
+  if (!columns.some((item) => item.primaryKey) && inlineRowId === null) {
     toast(
       "This table has no primary key, so rows cannot be edited safely",
       "error",
@@ -3574,12 +3710,14 @@ async function beginInlineEdit(
   }
 
   const values = rowByColumn(tab, row);
-  const keys: CellInput[] = columns
-    .filter((item) => item.primaryKey)
-    .map((item) => ({
-      column: item.name,
-      value: cellToInput(values.get(item.name)),
-    }));
+  const keys: CellInput[] = columns.some((item) => item.primaryKey)
+    ? columns
+        .filter((item) => item.primaryKey)
+        .map((item) => ({
+          column: item.name,
+          value: cellToInput(values.get(item.name)),
+        }))
+    : [{ column: "rowid", value: inlineRowId }];
   if (keys.some((key) => key.value === null)) {
     toast(
       "This row has a NULL primary key value and cannot be changed safely",
@@ -3737,7 +3875,9 @@ async function deleteSelectedRow(tab: TableTab): Promise<void> {
       tab.table,
     );
     const keys = columns.filter((column) => column.primaryKey);
-    if (keys.length === 0) {
+    const kindNow = conns.get(tab.profileId)?.profile.kind;
+    const isSqliteKeyless = keys.length === 0 && kindNow === "sqlite";
+    if (keys.length === 0 && !isSqliteKeyless) {
       toast("This table has no primary key, so rows cannot be deleted safely", "error");
       return;
     }
@@ -3747,10 +3887,15 @@ async function deleteSelectedRow(tab: TableTab): Promise<void> {
       const r = tab.result?.rows[idx];
       if (!r) continue;
       const current = rowByColumn(tab, r);
-      const rowKeyCells: CellInput[] = keys.map((col) => ({
-        column: col.name,
-        value: cellToInput(current.get(col.name)),
-      }));
+      const rowKeyCells: CellInput[] = isSqliteKeyless
+        ? (() => {
+            const v = sqliteRowId(tab, r);
+            return v === null ? [] : [{ column: "rowid", value: v }];
+          })()
+        : keys.map((col) => ({
+            column: col.name,
+            value: cellToInput(current.get(col.name)),
+          }));
       if (rowKeyCells.some((k) => k.value === null)) {
         toast("One of the selected rows has a NULL primary key and cannot be deleted safely", "error");
         return;
@@ -3789,9 +3934,136 @@ async function deleteSelectedRow(tab: TableTab): Promise<void> {
 
 /* ------------------------------------------------------------- tab actions */
 
+const ACCENT_KEY = "chilldb.accent";
+const THEME_KEY = "chilldb.theme";
+
+export type AppTheme = "dark" | "light";
+
+export function themeChoice(): AppTheme {
+  try {
+    return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+export function applyTheme(theme: AppTheme): void {
+  document.documentElement.dataset.theme = theme;
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    /* ignore */
+  }
+}
+
+export const ACCENT_PRESETS: { name: string; bg: string; soft: string }[] = [
+  { name: "Amber", bg: "#f0b24a", soft: "rgba(240, 178, 74, 0.14)" },
+  { name: "Blue", bg: "#6ea8fe", soft: "rgba(110, 168, 254, 0.16)" },
+  { name: "Green", bg: "#63c68f", soft: "rgba(99, 198, 143, 0.15)" },
+  { name: "Red", bg: "#ef6b6b", soft: "rgba(239, 107, 107, 0.15)" },
+  { name: "Violet", bg: "#9d8cff", soft: "rgba(157, 140, 255, 0.16)" },
+];
+
+export function accentChoice(): string {
+  try {
+    return localStorage.getItem(ACCENT_KEY) ?? ACCENT_PRESETS[0].bg;
+  } catch {
+    return ACCENT_PRESETS[0].bg;
+  }
+}
+
+export function applyAccent(bg: string): void {
+  const hex = bg.trim();
+  const preset = ACCENT_PRESETS.find((p) => p.bg.toLowerCase() === hex.toLowerCase());
+  const soft = preset?.soft ?? "rgba(240, 178, 74, 0.14)";
+  document.documentElement.style.setProperty("--accent", hex);
+  document.documentElement.style.setProperty("--accent-soft", soft);
+  try {
+    localStorage.setItem(ACCENT_KEY, hex);
+  } catch {
+    /* ignore */
+  }
+}
+
+function openSettingsTab(): void {
+  const existing = tabs.find((tab): tab is SettingsTab => tab.type === "settings");
+  if (existing) {
+    activeTabId = existing.id;
+    renderTabbar();
+    renderWorkspace();
+    return;
+  }
+  const tab: SettingsTab = {
+    id: crypto.randomUUID(),
+    type: "settings",
+    title: "Settings",
+  };
+  tabs.push(tab);
+  activeTabId = tab.id;
+  renderTabbar();
+  renderWorkspace();
+}
+
+function renderSettingsTab(ws: HTMLDivElement, tab: SettingsTab): void {
+  void tab;
+  const current = accentChoice();
+  const theme = themeChoice();
+  ws.innerHTML = `
+    <div class="view settings-view">
+      <div class="view-toolbar">
+        <span class="view-label">${icons.gear} Settings</span>
+      </div>
+      <div class="settings-panel">
+        <section class="settings-section">
+          <h3>Theme</h3>
+          <p class="settings-hint">Switch between dark and light appearance.</p>
+          <div class="accent-swatches" role="radiogroup" aria-label="Theme">
+            <button type="button" class="accent-swatch theme-dark ${theme === "dark" ? "selected" : ""}"
+              data-theme="dark" title="Dark mode">
+              ${theme === "dark" ? '<span class="accent-check">✓</span>' : ""}
+              <span class="accent-name">Dark</span>
+            </button>
+            <button type="button" class="accent-swatch theme-light ${theme === "light" ? "selected" : ""}"
+              data-theme="light" title="Light mode">
+              ${theme === "light" ? '<span class="accent-check">✓</span>' : ""}
+              <span class="accent-name">Light</span>
+            </button>
+          </div>
+        </section>
+        <section class="settings-section">
+          <h3>Accent color</h3>
+          <p class="settings-hint">Applies to highlights, active states, and primary buttons.</p>
+          <div class="accent-swatches">
+            ${ACCENT_PRESETS.map(
+              (p) => `
+              <button type="button" class="accent-swatch ${p.bg.toLowerCase() === current.toLowerCase() ? "selected" : ""}"
+                data-accent="${p.bg}" title="${p.bg}" style="--swatch: ${p.bg}">
+                ${p.bg.toLowerCase() === current.toLowerCase() ? '<span class="accent-check">✓</span>' : ""}
+                <span class="accent-name">${p.name}</span>
+              </button>`,
+            ).join("")}
+          </div>
+        </section>
+      </div>
+    </div>
+  `;
+  ws.querySelectorAll<HTMLButtonElement>("[data-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyTheme(btn.dataset.theme === "light" ? "light" : "dark");
+      renderWorkspace();
+    });
+  });
+  ws.querySelectorAll<HTMLButtonElement>("[data-accent]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyAccent(btn.dataset.accent ?? ACCENT_PRESETS[0].bg);
+      renderWorkspace();
+    });
+  });
+}
+
 function newQueryTab(sql = ""): void {
   const preferred =
-    (activeTab() && conns.get(activeTab()!.profileId)) ||
+    (activeProfileId() ? conns.get(activeProfileId()!) : undefined) ||
     (lastProfileId ? conns.get(lastProfileId) : undefined) ||
     [...conns.values()][0];
 
@@ -4097,7 +4369,10 @@ function closeTabsToRight(id: string): void {
 
 function closeTabsForProfile(profileId: string): void {
   for (let i = tabs.length - 1; i >= 0; i--) {
-    if (tabs[i].profileId === profileId) tabs.splice(i, 1);
+    const t = tabs[i];
+    if (t.type !== "settings" && "profileId" in t && t.profileId === profileId) {
+      tabs.splice(i, 1);
+    }
   }
   if (!tabs.some((tab) => tab.id === activeTabId)) {
     activeTabId = tabs.length > 0 ? tabs[tabs.length - 1].id : null;
@@ -4106,7 +4381,8 @@ function closeTabsForProfile(profileId: string): void {
 
 function closeDataTabsForProfile(profileId: string): void {
   for (let i = tabs.length - 1; i >= 0; i--) {
-    if (tabs[i].profileId === profileId && tabs[i].type !== "query") {
+    const t = tabs[i];
+    if (t.type !== "settings" && "profileId" in t && t.profileId === profileId && t.type !== "query") {
       tabs.splice(i, 1);
     }
   }
@@ -4181,7 +4457,7 @@ async function switchDatabase(
     clearTableSearch();
     closeDataTabsForProfile(profileId);
     for (const tab of tabs) {
-      if (tab.profileId === profileId && tab.type === "query") {
+      if (tab.type === "query" && tab.profileId === profileId) {
         tab.connectionId = session.id;
         tab.result = undefined;
         tab.error = undefined;
@@ -4327,6 +4603,15 @@ async function resolveSavedSecrets(
 }
 
 async function connectSavedOrPrompt(profile: Profile): Promise<void> {
+  if (profile.kind === "sqlite" && !profile.sqliteRemote) {
+    try {
+      await connectProfile(profile, { password: "", sshSecret: "" });
+      toast(`Connected to ${profile.name}`, "success");
+    } catch (error) {
+      toast(errorMessage(error), "error");
+    }
+    return;
+  }
   if (profile.savePassword) {
     try {
       const saved = await api.loadCredentials(profile.id);
@@ -4377,9 +4662,15 @@ function readConnectionForm(form: HTMLFormElement): {
           : ("password" as const),
       sshKeyPath: String(data.get("sshKeyPath") ?? ""),
       sshVerifyHost: data.get("sshVerifyHost") === "on",
+      filePath: String(data.get("filePath") ?? ""),
+      remoteUrl: String(data.get("remoteUrl") ?? ""),
+      sqliteRemote: data.get("sqliteRemote") === "true",
     },
     secrets: {
-      password: String(data.get("password") ?? ""),
+      password:
+        kind === "sqlite" && data.get("sqliteRemote") === "true"
+          ? String(data.get("remoteToken") ?? "")
+          : String(data.get("password") ?? ""),
       sshSecret: String(data.get("sshSecret") ?? ""),
     },
   };
@@ -4406,6 +4697,9 @@ function openConnectionModal(existing?: Profile): void {
       sshAuth: "password",
       sshKeyPath: "",
       sshVerifyHost: true,
+      filePath: "",
+      remoteUrl: "",
+      sqliteRemote: false,
     };
 
   const backdrop = openModal(`
@@ -4416,6 +4710,7 @@ function openConnectionModal(existing?: Profile): void {
       </div>
       <div class="modal-body form-grid">
         <input type="hidden" name="id" value="${esc(profile.id)}" />
+        <input type="hidden" name="sqliteRemote" value="false" />
         <label class="field wide">
           <span>Name</span>
           <input name="name" required value="${esc(profile.name)}" placeholder="My database" />
@@ -4425,38 +4720,64 @@ function openConnectionModal(existing?: Profile): void {
           <select name="kind">
             <option value="postgres" ${profile.kind === "postgres" ? "selected" : ""}>PostgreSQL</option>
             <option value="mysql" ${profile.kind === "mysql" ? "selected" : ""}>MySQL / MariaDB</option>
+            <option value="sqlite" ${profile.kind === "sqlite" ? "selected" : ""}>SQLite</option>
           </select>
         </label>
-        <label class="field">
+        <div class="wide form-mode-switch" role="tablist" aria-label="Connection input mode">
+          <button type="button" class="btn small form-mode-btn" id="mode-manual" role="tab" aria-selected="true">Manual</button>
+          <button type="button" class="btn small form-mode-btn" id="mode-dsn" role="tab" aria-selected="false">Connection URL</button>
+        </div>
+        <label class="field wide" id="dsn-field" hidden>
+          <span>Connection URL (DSN)</span>
+          <div class="file-picker-row">
+            <input name="dsn" value="${esc(profile.kind === "sqlite" && profile.sqliteRemote ? profile.remoteUrl : "")}" placeholder="postgres://user:pass@host:5432/db?sslmode=require" autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn" id="btn-fill-dsn" title="Fill the form from this URL">Fill form</button>
+          </div>
+          <small>Paste <code>postgres://</code>, <code>mysql://</code>, <code>sqlite://</code>, or <code>libsql://…?authToken=…</code>. Secrets stay in memory and are never saved.</small>
+        </label>
+        <label class="field wide" id="sqlite-file-field" hidden>
+          <span>Database file</span>
+          <div class="file-picker-row">
+            <input name="filePath" value="${esc(profile.filePath ?? "")}" placeholder="/home/user/data/app.db or :memory:" autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn" id="btn-browse-sqlite" title="Browse for a database file">Browse…</button>
+          </div>
+          <small>Path to a .db / .sqlite file, or <code>:memory:</code> for a temporary database.</small>
+        </label>
+        <label class="field wide" id="sqlite-token-field" hidden>
+          <span>Auth token</span>
+          <input name="remoteToken" type="password" autocomplete="off" placeholder="••••••••" />
+          <small>Session-only unless saved in the OS keychain.</small>
+        </label>
+        <label class="field" data-network-field>
           <span>Host</span>
           <input name="host" required value="${esc(profile.host)}" placeholder="localhost" />
         </label>
-        <label class="field">
+        <label class="field" data-network-field>
           <span>Port</span>
           <input name="port" type="number" min="1" max="65535" value="${profile.port}" />
         </label>
-        <label class="field">
+        <label class="field" data-network-field>
           <span>Database</span>
           <input name="database" value="${esc(profile.database)}" placeholder="${profile.kind === "postgres" ? "postgres (optional)" : "optional"}" />
         </label>
-        <label class="field">
+        <label class="field" data-network-field>
           <span>Username</span>
           <input name="username" value="${esc(profile.username)}" placeholder="postgres" />
         </label>
-        <label class="field wide">
+        <label class="field wide" data-network-field data-password-field>
           <span>Password</span>
           <input name="password" type="password" autocomplete="off" placeholder="${existing?.savePassword ? "Saved in the OS keychain — leave blank to keep it" : "••••••••"}" />
           <small>Used for this session only unless you save it in the OS keychain.</small>
         </label>
-        <label class="check wide">
+        <label class="check wide" id="save-keychain-field">
           <input type="checkbox" name="savePassword" ${profile.savePassword ? "checked" : ""} />
           <span>Save password in the OS keychain (GNOME Keyring, KWallet, or Windows Credential Manager)</span>
         </label>
-        <label class="check wide">
+        <label class="check wide" data-network-field data-ssl-field>
           <input type="checkbox" name="ssl" ${profile.ssl ? "checked" : ""} />
           <span>Require SSL/TLS</span>
         </label>
-        <label class="field wide">
+        <label class="field wide" data-network-field data-ssl-field>
           <span>SSL Mode</span>
           <select name="sslMode">
             <option value="require" ${profile.sslMode === "require" || !profile.sslMode ? "selected" : ""}>Require (verify CA if possible)</option>
@@ -4469,7 +4790,7 @@ function openConnectionModal(existing?: Profile): void {
           <input type="checkbox" name="readOnly" ${profile.readOnly ? "checked" : ""} />
           <span>Read-only mode (block INSERT, UPDATE, DELETE, and DDL queries)</span>
         </label>
-        <label class="check wide">
+        <label class="check wide" data-network-field data-ssh-field>
           <input type="checkbox" name="sshEnabled" id="ssh-enabled" ${profile.sshEnabled ? "checked" : ""} />
           <span>Connect through an SSH tunnel</span>
         </label>
@@ -4542,6 +4863,125 @@ function openConnectionModal(existing?: Profile): void {
   sshAuth.addEventListener("change", syncSsh);
   syncSsh();
 
+  let formMode: "manual" | "dsn" =
+    profile.kind === "sqlite" && profile.sqliteRemote ? "dsn" : "manual";
+  const manualBtn = form.querySelector<HTMLButtonElement>("#mode-manual")!;
+  const dsnBtn = form.querySelector<HTMLButtonElement>("#mode-dsn")!;
+  const dsnField = form.querySelector<HTMLElement>("#dsn-field")!;
+  const remoteFlagInput = form.querySelector<HTMLInputElement>("[name=sqliteRemote]")!;
+  const syncFormMode = () => {
+    const dsn = formMode === "dsn";
+    dsnField.hidden = !dsn;
+    remoteFlagInput.value =
+      kindSelect.value === "sqlite" && dsn ? "true" : "false";
+    manualBtn.classList.toggle("active", !dsn);
+    dsnBtn.classList.toggle("active", dsn);
+    manualBtn.setAttribute("aria-selected", String(!dsn));
+    dsnBtn.setAttribute("aria-selected", String(dsn));
+  };
+  manualBtn.addEventListener("click", () => { formMode = "manual"; syncFormMode(); syncKindVisibility(); });
+  dsnBtn.addEventListener("click", () => { formMode = "dsn"; syncFormMode(); syncKindVisibility(); });
+  const syncKindVisibility = () => {
+    const kind = kindSelect.value as DbKind;
+    const isSqlite = kind === "sqlite";
+    const dsn = formMode === "dsn";
+    const remote = isSqlite && dsn;
+    remoteFlagInput.value = remote ? "true" : "false";
+    form.querySelectorAll<HTMLElement>("[data-network-field]").forEach((el) => {
+      el.hidden = isSqlite || (dsn && !el.hasAttribute("data-password-field"));
+    });
+    const fileField = form.querySelector<HTMLElement>("#sqlite-file-field");
+    if (fileField) fileField.hidden = !isSqlite || dsn;
+    const tokenField = form.querySelector<HTMLElement>("#sqlite-token-field");
+    if (tokenField) tokenField.hidden = !remote;
+    const keychainField = form.querySelector<HTMLElement>("#save-keychain-field");
+    if (keychainField) keychainField.hidden = isSqlite && !remote;
+    const hostInput = form.querySelector<HTMLInputElement>("[name=host]");
+    if (hostInput) hostInput.required = !isSqlite && !dsn;
+    const fileInput = form.querySelector<HTMLInputElement>("[name=filePath]");
+    if (fileInput) fileInput.required = isSqlite && !dsn;
+  };
+  form
+    .querySelector<HTMLButtonElement>("#btn-fill-dsn")
+    ?.addEventListener("click", async () => {
+      const input = form.querySelector<HTMLInputElement>("[name=dsn]");
+      const raw = input?.value.trim() ?? "";
+      if (!raw) {
+        setStatus("Paste a connection URL first", "error");
+        return;
+      }
+      try {
+        const [parsed, password] = await api.parseDsn(raw);
+        const set = (name: string, value: string) => {
+          const el = form.querySelector<HTMLInputElement | HTMLSelectElement>(`[name=${name}]`);
+          if (el) {
+            el.value = value;
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        };
+        set("kind", parsed.kind);
+        if (parsed.kind !== "sqlite") {
+          set("host", parsed.host);
+          set("port", String(parsed.port));
+          set("username", parsed.username);
+          set("database", parsed.database);
+          if (parsed.sslMode) set("sslMode", parsed.sslMode);
+        }
+        if (parsed.kind === "sqlite") {
+          if (parsed.sqliteRemote) {
+            const tokenEl = form.querySelector<HTMLInputElement>("[name=remoteToken]");
+            if (tokenEl) tokenEl.value = password;
+            setStatus(
+              password
+                ? "Remote SQLite URL kept. Token placed in the auth token field."
+                : "Remote SQLite URL kept. Add an auth token to connect.",
+              password ? "success" : "info",
+            );
+          } else {
+            set("filePath", parsed.host);
+            setStatus("SQLite path filled from the URL.", "success");
+          }
+        } else if (password) {
+          set("password", password);
+          setStatus(
+            parsed.hasPassword
+              ? `Form filled from URL${parsed.sslMode ? ` (sslmode=${parsed.sslMode})` : ""}. Password placed in the password field.`
+              : "Form filled from URL.",
+            "success",
+          );
+        } else {
+          setStatus("Form filled from URL.", "success");
+        }
+        profile.kind = parsed.kind;
+        formMode = parsed.kind === "sqlite" && parsed.sqliteRemote ? "dsn" : "manual";
+        syncFormMode();
+        syncKindVisibility();
+      } catch (error) {
+        setStatus(esc(errorMessage(error)), "error");
+      }
+    });
+  form
+    .querySelector<HTMLButtonElement>("#btn-browse-sqlite")
+    ?.addEventListener("click", async () => {
+      try {
+        const { open } = await import("@tauri-apps/plugin-dialog");
+        const selected = await open({
+          multiple: false,
+          directory: false,
+          filters: [{ name: "SQLite database", extensions: ["db", "sqlite", "sqlite3", "db3"] }],
+        });
+        if (typeof selected === "string" && selected) {
+          const input = form.querySelector<HTMLInputElement>("[name=filePath]");
+          if (input) {
+            input.value = selected;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        }
+      } catch (error) {
+        setStatus(esc(errorMessage(error)), "error");
+      }
+    });
   kindSelect.addEventListener("change", () => {
     const kind = kindSelect.value as DbKind;
     const previousDefault = defaultPort(profile.kind);
@@ -4550,20 +4990,83 @@ function openConnectionModal(existing?: Profile): void {
     }
     databaseInput.placeholder = kind === "postgres" ? "postgres (optional)" : "optional";
     profile.kind = kind;
+    syncKindVisibility();
   });
+  syncFormMode();
+  syncKindVisibility();
 
   const setStatus = (html: string, kind: "info" | "success" | "error") => {
     status.className = `form-status wide ${kind}`;
     status.innerHTML = html;
   };
 
+  const resolveCandidate = async (): Promise<{ profile: Profile; secrets: Secrets }> => {
+    const { profile, secrets } = readConnectionForm(form);
+    if (formMode !== "dsn") return { profile, secrets };
+    const raw = form.querySelector<HTMLInputElement>("[name=dsn]")?.value.trim() ?? "";
+    if (!raw) throw new Error("Paste a connection URL first");
+    const [parsed, password] = await api.parseDsn(raw);
+    if (parsed.kind === "sqlite") {
+      const tokenEl = form.querySelector<HTMLInputElement>("[name=remoteToken]");
+      const token = tokenEl?.value.trim() ?? "";
+      const merged: Profile = parsed.sqliteRemote
+        ? { ...profile, kind: "sqlite", sqliteRemote: true, remoteUrl: parsed.host }
+        : { ...profile, kind: "sqlite", sqliteRemote: false, filePath: parsed.host };
+      return {
+        profile: merged,
+        secrets: {
+          password: parsed.sqliteRemote ? token || password || secrets.password : "",
+          sshSecret: secrets.sshSecret,
+        },
+      };
+    }
+    const portEl = form.querySelector<HTMLInputElement>("[name=port]");
+    const port = portEl?.value ? Number(portEl.value) : parsed.port;
+    const merged: Profile = {
+      ...profile,
+      kind: parsed.kind,
+      host: parsed.host,
+      port,
+      username: parsed.username || profile.username,
+      database: parsed.database || profile.database,
+      ssl: profile.ssl,
+      sslMode: parsed.sslMode || profile.sslMode,
+    };
+    const mergedSecrets: Secrets = {
+      password: password || secrets.password,
+      sshSecret: secrets.sshSecret,
+    };
+    return { profile: merged, secrets: mergedSecrets };
+  };
+  const validateCandidate = async (candidate: Profile, secrets: Secrets): Promise<string | null> => {
+    if (candidate.kind === "sqlite") {
+      if (candidate.sqliteRemote) {
+        if (!candidate.remoteUrl.trim()) return "Remote database URL is required";
+        if (secrets.password.trim()) return null;
+        const stored = await api.loadCredentials(candidate.id).catch(() => null);
+        if (stored?.password) return null;
+        return "Auth token is required";
+      }
+      return candidate.filePath.trim() ? null : "SQLite database file path is required";
+    }
+    return candidate.host ? null : "Host is required";
+  };
+
   backdrop
     .querySelector<HTMLButtonElement>("#btn-test")
     ?.addEventListener("click", async () => {
       const button = backdrop.querySelector<HTMLButtonElement>("#btn-test")!;
-      const { profile: candidate, secrets } = readConnectionForm(form);
-      if (!candidate.host) {
-        setStatus("Host is required", "error");
+      let candidate: Profile;
+      let secrets: Secrets;
+      try {
+        ({ profile: candidate, secrets } = await resolveCandidate());
+      } catch (error) {
+        setStatus(esc(errorMessage(error)), "error");
+        return;
+      }
+      const invalid = await validateCandidate(candidate, secrets);
+      if (invalid) {
+        setStatus(invalid, "error");
         return;
       }
       button.disabled = true;
@@ -4589,13 +5092,21 @@ function openConnectionModal(existing?: Profile): void {
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const { profile: candidate, secrets } = readConnectionForm(form);
+    let candidate: Profile;
+    let secrets: Secrets;
+    try {
+      ({ profile: candidate, secrets } = await resolveCandidate());
+    } catch (error) {
+      setStatus(esc(errorMessage(error)), "error");
+      return;
+    }
     if (!candidate.name.trim()) {
       setStatus("Name is required", "error");
       return;
     }
-    if (!candidate.host.trim()) {
-      setStatus("Host is required", "error");
+    const invalid = await validateCandidate(candidate, secrets);
+    if (invalid) {
+      setStatus(invalid, "error");
       return;
     }
 
@@ -4648,14 +5159,14 @@ function openConnectModal(profile: Profile): void {
       </div>
       <div class="modal-body">
         <div class="connect-summary">
-          <span class="db-badge ${profile.kind}">${profile.kind === "postgres" ? "PG" : "MY"}</span>
+          <span class="db-badge ${profile.kind}">${dbKindBadge(profile.kind)}</span>
           <div>
             <strong>${esc(profile.name)}</strong>
-            <small>${esc(profile.username || "user")}@${esc(profile.host)}:${profile.port}${profile.database ? ` / ${esc(profile.database)}` : ""}</small>
+            <small>${esc(profileTargetText(profile))}</small>
           </div>
         </div>
         <label class="field wide">
-          <span>Database password</span>
+          <span>${profile.kind === "sqlite" && profile.sqliteRemote ? "Auth token" : "Database password"}</span>
           <input name="password" type="password" autocomplete="off" placeholder="••••••••" />
         </label>
         ${
@@ -4668,7 +5179,7 @@ function openConnectModal(profile: Profile): void {
         }
         <label class="check wide">
           <input type="checkbox" name="savePassword" ${profile.savePassword ? "checked" : ""} />
-          <span>Save ${profile.sshEnabled ? "database and SSH passwords" : "password"} in the OS keychain</span>
+          <span>Save ${profile.sshEnabled ? "database and SSH passwords" : "secret"} in the OS keychain</span>
         </label>
         <div class="form-status wide" id="form-status"></div>
       </div>
@@ -4890,9 +5401,11 @@ function showSchemaMenu(
   const menu = document.createElement("div");
   menu.className = "context-menu";
   const readOnly = connectionReadOnly(profileId);
+  const conn = conns.get(profileId);
+  const isSqlite = conn?.profile.kind === "sqlite";
   menu.innerHTML = `
     <button type="button" data-schema-menu="export">${icons.database}<span>Export to SQL Dump</span></button>
-    ${readOnly ? "" : `
+    ${readOnly || isSqlite ? "" : `
     <div class="context-sep"></div>
     <button type="button" class="danger" data-schema-menu="delete">${icons.trash}<span>Delete</span></button>
     `}
@@ -5251,6 +5764,7 @@ document.addEventListener("keydown", (event) => {
         event.preventDefault();
         current.draftNewRow = null;
         updateResultPanel(current);
+        updateRowActions(current);
         return;
       }
     }
@@ -5320,6 +5834,7 @@ document.addEventListener("click", (event) => {
     event.stopPropagation();
     current.draftNewRow = null;
     updateResultPanel(current);
+    updateRowActions(current);
     return;
   }
 
@@ -5468,6 +5983,9 @@ document.addEventListener("click", (event) => {
     case "new-query":
       newQueryTab();
       break;
+    case "open-settings":
+      openSettingsTab();
+      break;
     case "insert-row": {
       const tab = activeTab();
       if (tab?.type === "table") {
@@ -5477,10 +5995,25 @@ document.addEventListener("click", (event) => {
           tab.draftNewRow = {};
         }
         updateResultPanel(tab);
+        updateRowActions(tab);
         if (tab.draftNewRow) {
           const firstInput = document.querySelector<HTMLInputElement>(".draft-input");
           firstInput?.focus();
         }
+      }
+      break;
+    }
+    case "submit-draft-row": {
+      const tab = activeTab();
+      if (tab?.type === "table") void saveDraftRow(tab);
+      break;
+    }
+    case "cancel-draft-row": {
+      const tab = activeTab();
+      if (tab?.type === "table") {
+        tab.draftNewRow = null;
+        updateResultPanel(tab);
+        updateRowActions(tab);
       }
       break;
     }
@@ -5613,6 +6146,8 @@ document.addEventListener("click", (event) => {
 });
 
 async function init(): Promise<void> {
+  applyAccent(accentChoice());
+  applyTheme(themeChoice());
   renderShell();
   renderSidebar();
   renderTabbar();

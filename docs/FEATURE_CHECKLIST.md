@@ -7,7 +7,7 @@ Dokumen checklist kebutuhan fitur database client modern untuk memandu pengemban
 ## 1. Konektivitas & Driver DBMS
 - [x] PostgreSQL support
 - [x] MySQL / MariaDB support
-- [ ] SQLite support (local file `.db`, `.sqlite`)
+- [x] SQLite support (local file `.db`, `.sqlite`, atau target Turso/libSQL remote dengan auth token)
 - [ ] Redis support (key-value browser)
 - [ ] Microsoft SQL Server (MSSQL) support
 - [ ] MongoDB support (NoSQL document viewer)

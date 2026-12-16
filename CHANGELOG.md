@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+- Row insert toolbar now swaps Add row for explicit Submit and Cancel buttons while a draft row is open, so saving a new row no longer depends on discovering the in-grid icon or the Ctrl+Enter shortcut.
+
+### Changed
+- CI now runs the Rust unit tests on pushes and pull requests, with `cargo fmt --check` and `cargo clippy -- -D warnings` as required checks. All 12 pre-existing Clippy warnings are fixed; the two `table_page` functions carry `#[allow(clippy::too_many_arguments)]` because their parameter lists mirror the frontend invoke contracts.
+
+### Fixed
+- Read-only enforcement is now explicit on `drop_index` and `edit_column` instead of relying only on the query classifier.
+- `search_tables` treats `%` and `_` literally (escaped) on all engines including Turso remote, so searches no longer act as wildcards.
+- Database connection errors (`switch database`, `create schema`, `rename database`) are sanitized consistently so connection URLs can no longer leak into UI messages.
+
+### Security
+- The Tauri file-dialog capability is scoped to `dialog:allow-open` (file picker only) instead of the full `dialog:default` set.
+
 ## [1.2.0] - 2026-12-10
 
 ### Added

@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use db::ParsedDsn;
 use db::{
     CellInput, DbKind, EditColumn, NewColumn, Profile, QueryResult, Session, SessionInfo,
     TableColumn, TableInfo,
@@ -77,12 +78,27 @@ fn save_profile(mut profile: Profile, state: State<'_, AppState>) -> Result<Prof
     profile.ssh_host = profile.ssh_host.trim().to_string();
     profile.ssh_username = profile.ssh_username.trim().to_string();
     profile.ssh_key_path = profile.ssh_key_path.trim().to_string();
+    profile.file_path = profile.file_path.trim().to_string();
+    profile.remote_url = profile.remote_url.trim().to_string();
 
     if profile.name.is_empty() {
         return Err("Connection name is required".to_string());
     }
-    if profile.host.is_empty() {
-        return Err("Host is required".to_string());
+    match profile.kind {
+        db::DbKind::Sqlite => {
+            if profile.sqlite_remote {
+                if profile.remote_url.is_empty() {
+                    return Err("Remote database URL is required".to_string());
+                }
+            } else if profile.file_path.is_empty() {
+                return Err("SQLite database file path is required".to_string());
+            }
+        }
+        _ => {
+            if profile.host.is_empty() {
+                return Err("Host is required".to_string());
+            }
+        }
     }
     if profile.id.is_empty() {
         profile.id = Uuid::new_v4().to_string();
@@ -158,6 +174,11 @@ async fn report_error(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     notify::report(&state.webhook_path, &context, &message).await
+}
+
+#[tauri::command]
+fn parse_dsn(dsn: String) -> Result<(ParsedDsn, String), String> {
+    db::parse_dsn(&dsn)
 }
 
 #[tauri::command]
@@ -324,7 +345,7 @@ async fn list_schema_indexes(
     state: State<'_, AppState>,
 ) -> Result<Vec<db::SchemaIndexInfo>, String> {
     let session = get_session(&state, &connection_id)?;
-    db::list_schema_indexes(&session, &schema).await
+    timed(db::list_schema_indexes(&session, &schema)).await
 }
 
 #[tauri::command]
@@ -358,6 +379,7 @@ async fn describe_table(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn table_page(
     connection_id: String,
     schema: String,
@@ -407,10 +429,7 @@ async fn update_row(
     state: State<'_, AppState>,
 ) -> Result<QueryResult, String> {
     let session = get_session(&state, &connection_id)?;
-    timed(db::update_row(
-        &session, &schema, &table, &values, &keys,
-    ))
-    .await
+    timed(db::update_row(&session, &schema, &table, &values, &keys)).await
 }
 
 #[tauri::command]
@@ -687,18 +706,26 @@ async fn drop_constraint(
     state: State<'_, AppState>,
 ) -> Result<QueryResult, String> {
     let session = get_session(&state, &connection_id)?;
-    timed(db::drop_constraint(&session, &schema, &table, &constraint_name, &constraint_type)).await
+    timed(db::drop_constraint(
+        &session,
+        &schema,
+        &table,
+        &constraint_name,
+        &constraint_type,
+    ))
+    .await
 }
 
 #[tauri::command]
 fn db_kinds() -> Vec<DbKind> {
-    vec![DbKind::Postgres, DbKind::Mysql]
+    vec![DbKind::Postgres, DbKind::Mysql, DbKind::Sqlite]
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             #[cfg(desktop)]
             app.handle()
@@ -723,6 +750,7 @@ pub fn run() {
             save_profile,
             report_error,
             delete_profile,
+            parse_dsn,
             test_connection,
             connect,
             switch_database,

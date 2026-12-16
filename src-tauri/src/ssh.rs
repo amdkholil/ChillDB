@@ -122,8 +122,12 @@ fn open_session(config: &SshConfig) -> Result<Session, String> {
         .next()
         .ok_or_else(|| format!("Could not resolve SSH host '{}'", config.host))?;
 
-    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(12))
-        .map_err(|e| format!("SSH connection to {}:{} failed: {e}", config.host, config.port))?;
+    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(12)).map_err(|e| {
+        format!(
+            "SSH connection to {}:{} failed: {e}",
+            config.host, config.port
+        )
+    })?;
     tcp.set_nodelay(true).ok();
 
     let mut session = Session::new().map_err(|e| format!("Could not create SSH session: {e}"))?;
@@ -337,11 +341,7 @@ fn forward(stream: TcpStream, config: &SshConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn write_channel(
-    channel: &Mutex<Channel>,
-    mut data: &[u8],
-    closed: &AtomicBool,
-) -> Result<(), ()> {
+fn write_channel(channel: &Mutex<Channel>, mut data: &[u8], closed: &AtomicBool) -> Result<(), ()> {
     while !data.is_empty() {
         if closed.load(Ordering::SeqCst) {
             return Err(());

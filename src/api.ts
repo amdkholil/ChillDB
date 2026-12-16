@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CellInput,
+  ParsedDsn,
   CreateConstraintInput,
   CreateIndexInput,
   DbKind,
@@ -61,6 +62,10 @@ export const api = {
 
   deleteProfile(id: string): Promise<void> {
     return invoke("delete_profile", { id });
+  },
+
+  parseDsn(dsn: string): Promise<[ParsedDsn, string]> {
+    return invoke("parse_dsn", { dsn });
   },
 
   testConnection(

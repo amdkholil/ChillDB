@@ -1,4 +1,4 @@
-export type DbKind = "postgres" | "mysql";
+export type DbKind = "postgres" | "mysql" | "sqlite";
 export type SshAuth = "password" | "key";
 
 export interface Profile {
@@ -20,6 +20,20 @@ export interface Profile {
   sshAuth: SshAuth;
   sshKeyPath: string;
   sshVerifyHost: boolean;
+  filePath: string;
+  remoteUrl: string;
+  sqliteRemote: boolean;
+}
+
+export interface ParsedDsn {
+  kind: DbKind;
+  host: string;
+  port: number;
+  username: string;
+  database: string;
+  sslMode: string;
+  hasPassword: boolean;
+  sqliteRemote: boolean;
 }
 
 export interface SavedCredentials {
@@ -239,7 +253,13 @@ export interface CreateTableTab {
   columns: CreateTableColumn[];
 }
 
-export type ViewTab = QueryTab | TableTab | StructureTab | CreateTableTab;
+export interface SettingsTab {
+  id: string;
+  type: "settings";
+  title: string;
+}
+
+export type ViewTab = QueryTab | TableTab | StructureTab | CreateTableTab | SettingsTab;
 
 export interface ConnectionState {
   profile: Profile;
