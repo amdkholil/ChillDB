@@ -60,6 +60,48 @@ function cargoLockVersion() {
   return match[1];
 }
 
+function cargoPackageVersion(name) {
+  const match = read(files.cargoLock).match(
+    new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]+)"`),
+  );
+  if (!match) throw new Error(`Could not find package "${name}" in Cargo.lock`);
+  return match[1];
+}
+
+function npmPackageVersion(name) {
+  const lock = JSON.parse(read(files.packageLock));
+  const version = lock.packages?.[`node_modules/${name}`]?.version;
+  if (!version) throw new Error(`Could not find package "${name}" in package-lock.json`);
+  return version;
+}
+
+function majorMinor(version) {
+  const clean = version.split("-")[0];
+  const [major, minor] = clean.split(".");
+  return `${major}.${minor}`;
+}
+
+function checkTauri() {
+  const pairs = [
+    ["@tauri-apps/api", "tauri"],
+    ["@tauri-apps/plugin-dialog", "tauri-plugin-dialog"],
+    ["@tauri-apps/plugin-process", "tauri-plugin-process"],
+    ["@tauri-apps/plugin-updater", "tauri-plugin-updater"],
+  ];
+  const errors = [];
+  for (const [jsName, rustName] of pairs) {
+    const js = npmPackageVersion(jsName);
+    const rust = cargoPackageVersion(rustName);
+    if (majorMinor(js) !== majorMinor(rust)) {
+      errors.push(
+        `${jsName} is ${js} but ${rustName} is ${rust}. Tauri requires matching major/minor versions. Update one side so both agree.`,
+      );
+    }
+  }
+  report(errors);
+  console.log("Tauri package parity check passed");
+}
+
 function changelogSection(version) {
   const text = read(files.changelog);
   const marker = `## [${version}]`;
@@ -175,11 +217,14 @@ if (command === "check") {
       ? process.argv[4]
       : undefined;
   check(tag);
+} else if (command === "check-tauri") {
+  checkTauri();
 } else if (command === "set") {
   set(argument);
 } else {
   console.error("Usage:");
   console.error("  node scripts/version.mjs check [--tag vX.Y.Z]");
+  console.error("  node scripts/version.mjs check-tauri");
   console.error("  node scripts/version.mjs set X.Y.Z");
   process.exit(1);
 }

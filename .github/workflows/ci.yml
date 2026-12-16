@@ -56,6 +56,9 @@ jobs:
       - name: Check versions and changelog
         run: npm run version:check
 
+      - name: Check Tauri package parity
+        run: node scripts/version.mjs check-tauri
+
       - name: Build frontend
         run: npm run build
 

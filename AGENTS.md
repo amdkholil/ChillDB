@@ -21,6 +21,7 @@ opt-in saved passwords live in the operating system credential store.
 | Rust tests            | `cargo test --manifest-path src-tauri/Cargo.toml`    |
 | Run the app           | `npm run tauri dev`                                  |
 | Version consistency   | `npm run version:check`                              |
+| Tauri parity          | `node scripts/version.mjs check-tauri`               |
 | Set the next version  | `npm run version:set -- X.Y.Z`                       |
 
 Rust unit tests live in `src-tauri` (`#[cfg(test)]`, e.g. in `db.rs`)

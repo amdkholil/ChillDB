@@ -25,6 +25,9 @@ jobs:
       - name: Validate manifests and CHANGELOG
         run: node scripts/version.mjs check --tag "${GITHUB_REF_NAME}"
 
+      - name: Validate Tauri package parity
+        run: node scripts/version.mjs check-tauri
+
   release:
     name: Build (${{ matrix.platform }})
     needs: version
